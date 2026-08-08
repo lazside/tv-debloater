@@ -28,7 +28,7 @@ from .packages import (
 )
 from .storage import APP_DIR, LOG_PATH, Settings, load_history, save_history, stamp
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_URL = "https://github.com/lazside/tv-debloater"
 
 # Past-tense log labels per batch action.
@@ -51,6 +51,7 @@ def human_bytes(n: str | int) -> str:
             return f"{size:.1f} {unit}" if size < 10 else f"{size:.0f} {unit}"
         size /= 1024
     return f"{size:.1f} TB"
+
 
 ADB_CANDIDATES = [
     os.path.join(APP_DIR, "adb.exe"),
@@ -103,6 +104,7 @@ class DebloaterApp:
         self.root.config(menu=menubar)
 
         self._build_ui()
+        self._bind_shortcuts()
         self.apply_theme()
         self._set_busy(False)
 
@@ -150,9 +152,8 @@ class DebloaterApp:
         tools.pack(fill="x")
         ttk.Label(tools, text="Filter:").pack(side="left")
         self.filter_var = tk.StringVar()
-        ttk.Entry(tools, textvariable=self.filter_var, width=22).pack(
-            side="left", padx=(6, 4)
-        )
+        self.filter_entry = ttk.Entry(tools, textvariable=self.filter_var, width=22)
+        self.filter_entry.pack(side="left", padx=(6, 4))
         self.filter_var.trace_add("write", lambda *_: self.render())
         ttk.Label(tools, text="Category:").pack(side="left", padx=(12, 4))
         self.cat_var = tk.StringVar(value="All")
@@ -165,6 +166,10 @@ class DebloaterApp:
         )
         self.cat_combo.pack(side="left")
         self.cat_var.trace_add("write", lambda *_: self.render())
+        self.sys_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            tools, text="System only", variable=self.sys_only, command=self.render
+        ).pack(side="left", padx=(12, 0))
         self.btn_rec = ttk.Button(
             tools,
             text="Select recommended",
@@ -199,8 +204,10 @@ class DebloaterApp:
         self.tree.pack(fill="both", expand=True, padx=1, pady=1)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Button-3>", self.on_right_click)
+        self.tree.bind("<Double-1>", self.on_double_click)
         self.ctx = tk.Menu(self.root, tearoff=0)
         self.ctx.add_command(label="Show details", command=self.show_details)
+        self.ctx.add_command(label="Refresh details", command=self.refresh_details)
         self.ctx.add_separator()
         self.ctx.add_command(label="Disable", command=lambda: self.toggle(False))
         self.ctx.add_command(label="Enable", command=lambda: self.toggle(True))
@@ -245,6 +252,13 @@ class DebloaterApp:
             state="disabled",
         )
         self.btn_store.pack(side="left", padx=4)
+        self.btn_allrec = ttk.Button(
+            actions,
+            text="Disable all recommended",
+            command=self.disable_all_recommended,
+            state="disabled",
+        )
+        self.btn_allrec.pack(side="right")
 
         # Details panel (selected package info)
         self.det = ttk.Frame(self.root, padding=(12, 2))
@@ -298,8 +312,13 @@ class DebloaterApp:
 
     def run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         assert self.adb is not None, "adb missing"
+        # GUI apps spawn adb constantly; without CREATE_NO_WINDOW every call
+        # flashes a console window on Windows and slows the UI down.
+        kwargs: dict = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         return subprocess.run(
-            [self.adb, *args], capture_output=True, text=True, timeout=30
+            [self.adb, *args], capture_output=True, text=True, timeout=30, **kwargs
         )
 
     def safe_run(self, args: list[str]) -> subprocess.CompletedProcess[str] | None:
@@ -607,6 +626,70 @@ class DebloaterApp:
             self.root.clipboard_append(sel[0])
             self.log_msg(f"📋 Copied: {sel[0]}")
 
+    def refresh_details(self) -> None:
+        sel = self.tree.selection()
+        if sel:
+            pkg = self.tree.set(sel[0], "pkg")
+            self.details_cache.pop(pkg, None)
+            self.on_select()
+
+    def on_double_click(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if not sel or self.busy or not self.serial:
+            return
+        pkg = self.tree.set(sel[0], "pkg")
+        if category_of(pkg) == "protected":
+            self.log_msg(f"⛔ Protected — cannot toggle: {pkg}")
+            return
+        if self.packages.get(pkg) == "disabled":
+            if self.settings.data["confirm"] and not messagebox.askokcancel(
+                "Enable", f"Enable {label_of(pkg)}?"
+            ):
+                return
+            self.spawn(lambda: self._batch([pkg], ["enable"], "enable"))
+        else:
+            if self.settings.data["confirm"] and not messagebox.askokcancel(
+                "Disable", f"Disable {label_of(pkg)}?\n\n{describe(pkg)}"
+            ):
+                return
+            self.spawn(
+                lambda: self._batch([pkg], ["disable-user", "--user", "0"], "disable")
+            )
+
+    def disable_all_recommended(self) -> None:
+        if self.busy or not self.serial:
+            return
+        targets = [
+            p
+            for p, s in self.packages.items()
+            if category_of(p) == "recommended" and s == "enabled"
+        ]
+        if not targets:
+            self.log_msg("No enabled recommended packages.")
+            return
+        if not messagebox.askokcancel(
+            "Disable all recommended",
+            f"Disable all {len(targets)} recommended packages?\n\n"
+            f"These are the curated safe list (storefronts, gallery, telemetry…).\n"
+            f"Everything stays reversible via Restore all.",
+        ):
+            return
+        self.spawn(
+            lambda: self._batch(targets, ["disable-user", "--user", "0"], "disable")
+        )
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind("<Control-f>", lambda _e: self.filter_entry.focus_set())
+        self.root.bind("<Control-r>", lambda _e: self.refresh())
+        self.root.bind("<F5>", lambda _e: self.refresh())
+        self.root.bind("<Control-d>", lambda _e: self.toggle(False))
+        self.root.bind("<Control-e>", lambda _e: self.toggle(True))
+        self.root.bind("<Control-a>", self._select_all_evt)
+
+    def _select_all_evt(self, _event=None) -> str:
+        self.select_all()
+        return "break"
+
     def on_select(self, _event=None) -> None:
         sel = self.tree.selection()
         if not sel:
@@ -659,6 +742,7 @@ class DebloaterApp:
             for var in self.det_vars.values():
                 var.set("—")
             return
+
         def parse_size(v: str | None) -> int:
             try:
                 return int(v or 0)
@@ -750,6 +834,8 @@ class DebloaterApp:
             c = category_of(pkg)
             if cat and c != cat:
                 continue
+            if self.sys_only.get() and pkg not in self.system:
+                continue
             if f not in pkg.lower() and f not in label_of(pkg).lower():
                 continue
             rows.append((pkg, state, c))
@@ -783,7 +869,15 @@ class DebloaterApp:
         dis = sum(1 for s in self.packages.values() if s == "disabled")
         m = self.device_info.get("model", "?")
         rel = self.device_info.get("release", "?")
-        return f"{self.serial} • {m} • Android {rel} • {total} apps • {dis} disabled • {rec} recommended • {ris} risky"
+        base = f"{self.serial} • {m} • Android {rel} • {total} apps • {dis} disabled • {rec} recommended • {ris} risky"
+        if (
+            self.filter_var.get().strip()
+            or self.cat_var.get() != "All"
+            or self.sys_only.get()
+        ):
+            shown = len(self.tree.get_children())
+            base += f" • showing {shown} of {total}"
+        return base
 
     def _update_status(self) -> None:
         if self._info_text is not None:
@@ -807,6 +901,7 @@ class DebloaterApp:
             self.btn_clear,
             self.btn_restore,
             self.btn_store,
+            self.btn_allrec,
             self.btn_rec,
             self.btn_all,
         ):
@@ -1087,7 +1182,9 @@ class DebloaterApp:
         try:
             with open(path, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
-                w.writerow(["App", "Package", "Version", "State", "Category", "System app"])
+                w.writerow(
+                    ["App", "Package", "Version", "State", "Category", "System app"]
+                )
                 for pkg in sorted(self.packages):
                     w.writerow(
                         [

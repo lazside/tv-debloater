@@ -28,6 +28,9 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 - 🔀 **Sortable columns** — click any header to sort
 - 🖱️ **Right-click context menu** — disable / enable / force-stop / clear data / copy package ID
 - 🎨 **Modern light & dark themes**, filter by name or category, "Select recommended" bulk mode
+- ⚡ **Fast** — adb runs hidden (no console flashes), package details cached
+- ⌨️ **Shortcuts** — `Ctrl+F` filter, `F5`/`Ctrl+R` refresh, `Ctrl+D`/`Ctrl+E` disable/enable, `Ctrl+A` select all
+- 🖱️ **Double-click a row** to toggle it; right-click → refresh details
 - 🛠️ **Settings** — default IP, auto-connect, confirmations, warnings, adb path
 - 🖥️ **Device info** — model, Android version, package counts
 

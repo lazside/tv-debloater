@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.3.0] — 2026-08-08
+
+### Performance
+
+- **No more flashing cmd windows** — every adb call now runs with
+  `CREATE_NO_WINDOW`, so the UI no longer flashes consoles on Windows and
+  package selection / refresh feel instant
+
+### Added
+
+- Double-click a package to disable/enable it instantly
+- **Disable all recommended** bulk button (curated safe list, one confirm)
+- **System only** checkbox — filter to system apps
+- Filter/status shows "showing X of Y" when filters are active
+- Keyboard shortcuts: `Ctrl+F` focus filter, `Ctrl+R` / `F5` refresh,
+  `Ctrl+D` disable, `Ctrl+E` enable, `Ctrl+A` select all
+- Right-click → **Refresh details** (re-fetch package info)
+
 ## [1.2.0] — 2026-08-08
 
 ### Added

@@ -28,7 +28,7 @@ from .packages import (
 )
 from .storage import APP_DIR, LOG_PATH, Settings, load_history, save_history, stamp
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_URL = "https://github.com/lazside/tv-debloater"
 
 # Past-tense log labels per batch action.
@@ -83,6 +83,8 @@ class DebloaterApp:
         self.busy = False
         self.q: queue.Queue[tuple] = queue.Queue()
         self._info_text: str | None = None
+        self._pending_refresh = False
+        self.last_refresh = ""
 
         root.title(f"TV Debloater v{APP_VERSION}")
         root.geometry("1020x720")
@@ -162,7 +164,7 @@ class DebloaterApp:
             textvariable=self.cat_var,
             state="readonly",
             width=12,
-            values=["All", "Recommended", "Risky", "Unknown", "Protected"],
+            values=["All", "Disabled", "Recommended", "Risky", "Unknown", "Protected"],
         )
         self.cat_combo.pack(side="left")
         self.cat_var.trace_add("write", lambda *_: self.render())
@@ -170,6 +172,10 @@ class DebloaterApp:
         ttk.Checkbutton(
             tools, text="System only", variable=self.sys_only, command=self.render
         ).pack(side="left", padx=(12, 0))
+        self.btn_clearf = ttk.Button(
+            tools, text="Clear filters", command=self.clear_filters
+        )
+        self.btn_clearf.pack(side="left", padx=(8, 0))
         self.btn_rec = ttk.Button(
             tools,
             text="Select recommended",
@@ -198,7 +204,9 @@ class DebloaterApp:
             ("status", "State", 70, "center"),
             ("cat", "Category", 100, "center"),
         ]
+        self._heading_text: dict[str, str] = {}
         for col, text, width, anchor in columns:
+            self._heading_text[col] = text
             self.tree.heading(col, text=text, command=lambda c=col: self.sort_by(c))
             self.tree.column(col, width=width, anchor=anchor)
         self.tree.pack(fill="both", expand=True, padx=1, pady=1)
@@ -452,6 +460,7 @@ class DebloaterApp:
                 if pkg:
                     self.versions[pkg] = ver
         self.details_cache.clear()
+        self.last_refresh = stamp()
         self.log_msg(
             f"✔ Found {len(self.packages)} packages ({sum(1 for s in self.packages.values() if s == 'disabled')} disabled, {len(self.system)} system)."
         )
@@ -691,15 +700,18 @@ class DebloaterApp:
         return "break"
 
     def on_select(self, _event=None) -> None:
-        sel = self.tree.selection()
+        sel: list[str] = list(self.tree.selection())
         if not sel:
             self._update_status()
             self._show_details(None, None)
             return
+        if len(sel) > 1:
+            self.status_var.set(f"{len(sel)} packages selected")
         pkg = self.tree.set(sel[0], "pkg")
-        self.status_var.set(
-            f"{label_of(pkg)} — {describe(pkg)}  [{CATEGORY_LABEL[category_of(pkg)]}]"
-        )
+        if len(sel) == 1:
+            self.status_var.set(
+                f"{label_of(pkg)} — {describe(pkg)}  [{CATEGORY_LABEL[category_of(pkg)]}]"
+            )
         if pkg in self.details_cache:
             self._show_details(pkg, self.details_cache[pkg])
         else:
@@ -787,7 +799,9 @@ class DebloaterApp:
             elif kind == "connected":
                 self.serial = payload
                 self._set_connected(True)
-                self.refresh()
+                # refresh() no-ops while the connect op still holds the busy
+                # flag, so defer it until the pending op reports "done".
+                self._pending_refresh = True
             elif kind == "disconnected":
                 self.serial = None
                 self._set_connected(False)
@@ -799,6 +813,9 @@ class DebloaterApp:
             elif kind == "done":
                 self.render()
                 self._set_busy(False)
+                if self._pending_refresh:
+                    self._pending_refresh = False
+                    self.refresh()
         self.root.after(100, self.drain)
 
     def _apply_history(self, pkg: str, enabled: bool) -> None:
@@ -817,6 +834,17 @@ class DebloaterApp:
             self.sort_rev = not self.sort_rev
         else:
             self.sort_key, self.sort_rev = col, False
+        for c, text in self._heading_text.items():
+            arrow = ""
+            if c == self.sort_key:
+                arrow = " ▲" if not self.sort_rev else " ▼"
+            self.tree.heading(c, text=text + arrow)
+        self.render()
+
+    def clear_filters(self) -> None:
+        self.filter_var.set("")
+        self.cat_var.set("All")
+        self.sys_only.set(False)
         self.render()
 
     def render(self) -> None:
@@ -824,6 +852,7 @@ class DebloaterApp:
         f = self.filter_var.get().lower()
         cat = {
             "All": None,
+            "Disabled": "disabled",
             "Recommended": "recommended",
             "Risky": "risky",
             "Unknown": "unknown",
@@ -832,7 +861,10 @@ class DebloaterApp:
         rows = []
         for pkg, state in self.packages.items():
             c = category_of(pkg)
-            if cat and c != cat:
+            if cat == "disabled":
+                if state != "disabled":
+                    continue
+            elif cat and c != cat:
                 continue
             if self.sys_only.get() and pkg not in self.system:
                 continue
@@ -870,6 +902,8 @@ class DebloaterApp:
         m = self.device_info.get("model", "?")
         rel = self.device_info.get("release", "?")
         base = f"{self.serial} • {m} • Android {rel} • {total} apps • {dis} disabled • {rec} recommended • {ris} risky"
+        if self.last_refresh:
+            base += f" • updated {self.last_refresh}"
         if (
             self.filter_var.get().strip()
             or self.cat_var.get() != "All"
@@ -904,6 +938,7 @@ class DebloaterApp:
             self.btn_allrec,
             self.btn_rec,
             self.btn_all,
+            self.btn_clearf,
         ):
             b.configure(state=state)
 

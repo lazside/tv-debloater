@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.4.0] — 2026-08-08
+
+### Fixed
+
+- **Apps now load automatically after connecting** — a race made `refresh()`
+  silently no-op while the connect operation was still busy, so the list stayed
+  empty until you pressed Refresh manually
+
+### Added
+
+- **Disabled only** filter in the Category dropdown — shows just disabled apps
+- **Clear filters** button (resets text, category, system-only)
+- **Sort arrows** (▲/▼) on column headers
+- **Multi-select count** — status bar shows "N packages selected"
+- Last-refresh timestamp in the status bar
+
 ## [1.3.0] — 2026-08-08
 
 ### Performance

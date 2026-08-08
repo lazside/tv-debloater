@@ -20,8 +20,13 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 - ⚠️ **Risky warnings** — casting, launcher and assistant packages demand an extra confirmation
 - ↩️ **Restore all disabled** — every action is logged to `debloat_history.json`; one button puts the TV back exactly as you found it
 - 📦 **Export / Import** — save your disabled list and re-apply it to another TV
+- 📄 **CSV report export** — full package inventory (app, version, state, category, system)
 - 🎮 **Play Store toggle** — disable/enable the store in one click
 - 📊 **Live stats** — total / disabled / recommended / risky counts in the status bar
+- ℹ️ **Package details panel** — select any app to see version, install/update dates, size, UID, system & running state (from `dumpsys package`)
+- 📝 **Friendly app names + version column** for every package
+- 🔀 **Sortable columns** — click any header to sort
+- 🖱️ **Right-click context menu** — disable / enable / force-stop / clear data / copy package ID
 - 🎨 **Modern light & dark themes**, filter by name or category, "Select recommended" bulk mode
 - 🛠️ **Settings** — default IP, auto-connect, confirmations, warnings, adb path
 - 🖥️ **Device info** — model, Android version, package counts

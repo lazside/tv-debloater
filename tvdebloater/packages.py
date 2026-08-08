@@ -97,3 +97,59 @@ def describe(pkg: str) -> str:
     if pkg in PROTECTED:
         return "Protected — core system package"
     return "Unrecognized package"
+
+
+# Friendly display names for well-known packages; everything else gets a
+# derived label (last segment of the package ID).
+LABELS = {
+    "com.google.android.youtube": "YouTube",
+    "com.google.android.videos": "Google TV",
+    "com.google.android.apps.youtube.kids": "YouTube Kids",
+    "com.google.android.apps.youtube.music": "YouTube Music",
+    "com.google.android.play.games": "Play Games",
+    "com.google.android.tvrecommendations": "TV Recommendations",
+    "com.google.android.apps.tv.launcherx": "Google TV Home",
+    "com.google.android.apps.tv.dreamx": "Ambient Mode",
+    "com.google.android.apps.tv.search": "TV Search",
+    "com.google.android.apps.mediashell": "Cast Receiver",
+    "com.google.android.gms.cast.receiver": "Chromecast Built-in",
+    "com.google.android.googlequicksearchbox": "Google Search",
+    "com.google.android.apps.googleassistant": "Google Assistant",
+    "com.google.android.apps.wellbeing": "Digital Wellbeing",
+    "com.google.android.apps.tachyon": "Google Meet",
+    "com.google.android.feedback": "Feedback Agent",
+    "com.android.vending": "Play Store",
+    "com.android.settings": "Settings",
+    "com.android.systemui": "System UI",
+    "com.netflix.ninja": "Netflix",
+    "com.tcl.gallery": "TCL Gallery",
+    "com.tcl.notereminder": "Notes & Reminders",
+    "com.tcl.partnercustomizer": "Partner Customizer",
+    "com.tcl.appmarket2": "TCL App Store",
+    "com.tcl.messagebox": "TCL Messages",
+    "com.tcl.dashboard": "TCL Dashboard",
+    "com.tcl.exhibit": "TCL Exhibit",
+    "com.tcl.magiconnectfree": "Magic Connect",
+    "com.tcl.ocean.instructions": "TV Manuals",
+    "com.tcl.tvweishi": "TCL Video",
+    "com.tcl.appstatecontroller": "TCL App State",
+    "com.tcl.MultiScreenInteraction_TV": "Multi-screen",
+    "com.tcl.ui_mediaCenter": "USB Media",
+    "com.tcl.smartalexa": "Alexa",
+    "com.tcl.livetv": "Live TV",
+    "com.tcl.bi": "TCL Telemetry",
+    "com.tcl.tshop": "TCL Shop",
+    "com.tcl.guard": "TCL Guard",
+    "com.tcl.smarttv": "TCL Smart TV",
+    "com.tcl.browser": "TCL Browser",
+    "com.tcl.tv": "TCL Core TV",
+    "com.tcl.systemui": "TCL System UI",
+    "com.tcl.engineeringmode": "Engineering Mode",
+    "com.ktcp.video": "TCL VOD",
+}
+
+
+def label_of(pkg: str) -> str:
+    if pkg in LABELS:
+        return LABELS[pkg]
+    return pkg.split(".")[-1]

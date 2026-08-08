@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.2.0] — 2026-08-08
+
+### Added
+
+- Package details panel — select any app to see version, install/update dates,
+  size, UID, system-app and running state (from `dumpsys package`)
+- Friendly app names (curated `LABELS` + derived labels) shown in the list
+- Version column for every package (`pm list packages --show-versionname`)
+- Sortable columns — click any header to sort, click again to reverse
+- Right-click context menu — disable / enable / force-stop / clear data / copy ID
+- Force-stop action (`am force-stop`)
+- CSV report export — full package inventory (app, package, version, state, category, system)
+- Filter now matches friendly names too
+- System-app detection shown in list stats and details
+
+### Fixed
+
+- Clear data no longer records packages as "disabled" in history
+- "Cleared" log wording (was "cleard")
+
 ## [1.1.0] — 2026-08-08
 
 ### Added

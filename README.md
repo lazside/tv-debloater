@@ -59,25 +59,41 @@ Every operation is reversible. If something feels wrong, press **Restore all dis
 ```bash
 python "TV Debloater.pyw"          # launch the GUI
 python "TV Debloater.pyw" --selftest   # run built-in logic checks
-```
+```text
 
 ## Files
 
-| File | Purpose |
+```text
+TV Debloater.pyw      launcher (double-click this)
+tvdebloater/
+  app.py              GUI + adb logic (DebloaterApp)
+  packages.py         curated package safety data — edit to extend the list
+  storage.py          settings + history persistence
+pyproject.toml        project metadata (also drives Pyright)
+docs/screenshot.png   UI screenshot for the README
+```text
+
+| Runtime file | Purpose |
 | --- | --- |
-| `TV Debloater.pyw` | The entire application (single file, stdlib only) |
-| `settings.json` | Your preferences (created at runtime, git-ignored) |
+| `settings.json` | Your preferences (created next to the launcher, git-ignored) |
 | `debloat_history.json` | Disabled-package history per TV — drives Restore all (git-ignored) |
 | `debloat.log` | Timestamped log of every action (git-ignored) |
 
+Build the `.exe`:
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --windowed --name "TV Debloater" "TV Debloater.pyw"
+```text
+
 ## Extending the curated list
 
-The `CURATED` dict at the top of `TV Debloater.pyw` maps package names to `(category, description)`:
+The `CURATED` dict at the top of `tvdebloater/packages.py` maps package names to `(category, description)`:
 
 ```python
 "com.tcl.appmarket2": ("recommended", "TCL app store"),
 "com.google.android.apps.tv.launcherx": ("risky", "Google TV home launcher — disables home screen!"),
-```
+```text
 
 Add your own packages there and they get classified automatically. Package names vary by model and region — packages that don't exist on your TV simply never appear.
 

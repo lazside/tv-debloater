@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0] — 2026-08-08
+
+### Added
+
+- Modular code structure (`tvdebloater/` package): `app.py` (GUI + adb logic), `packages.py` (curated safety data), `storage.py` (persistence)
+- `pyproject.toml` project metadata (MIT, Python 3.10+)
+- PyInstaller packaging — build a standalone `TV Debloater.exe` (no Python needed)
+
 ## [1.0.0] — 2026-08-08
 
 Initial open-source release.

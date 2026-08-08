@@ -1,0 +1,9 @@
+# Local runtime state (personal data — never commit)
+settings.json
+debloat_history.json
+debloat.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/

@@ -1,0 +1,97 @@
+# TV Debloater
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey)
+
+A production-grade, GUI-based debloater for Android TV / Google TV / **TCL** televisions. Connects to your TV over adb and disables preinstalled bloatware — safely and **reversibly**.
+
+![TV Debloater screenshot](docs/screenshot.png)
+
+## Why this exists
+
+Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, games, assistant integrations. They slow down the UI, phone home, and clutter the home screen. This tool gives you a curated, categorized view of every package on the TV — and lets you disable the junk with one click, with safety rails so you don't brick your TV.
+
+## Features
+
+- 🔒 **Safe by design** — disables via `pm disable-user` only; nothing is ever uninstalled
+- 🛡️ **Protected packages** — Play Services, Settings, core TCL services and launchers are hard-blocked
+- 🏷️ **Curated categories** — every known package is classified as *Recommended*, *Risky*, or *Protected* (from real TCL/Google TV debloat lists)
+- ⚠️ **Risky warnings** — casting, launcher and assistant packages demand an extra confirmation
+- ↩️ **Restore all disabled** — every action is logged to `debloat_history.json`; one button puts the TV back exactly as you found it
+- 📦 **Export / Import** — save your disabled list and re-apply it to another TV
+- 🎮 **Play Store toggle** — disable/enable the store in one click
+- 📊 **Live stats** — total / disabled / recommended / risky counts in the status bar
+- 🎨 **Modern light & dark themes**, filter by name or category, "Select recommended" bulk mode
+- 🛠️ **Settings** — default IP, auto-connect, confirmations, warnings, adb path
+- 🖥️ **Device info** — model, Android version, package counts
+
+## Requirements
+
+- **Python 3.8+** (uses only the standard library — tkinter, json, subprocess)
+- **adb** (Android platform-tools) — [download here](https://developer.android.com/tools/releases/platform-tools) and put `adb.exe` on PATH, in `C:\platform-tools`, or next to the script (auto-detected)
+- A TCL / Google TV / Android TV with **Developer options → ADB debugging** enabled
+
+## Getting started
+
+1. Download `TV Debloater.pyw` (or clone this repo).
+2. On the TV: **Settings → About → click the build number 7 times**, then **Developer options → ADB debugging: ON**.
+3. Note the TV's IP (**Settings → Network**). The TV and PC must be on the same network.
+4. Run the app (double-click, or `python "TV Debloater.pyw"`), enter the IP, press **Connect**.
+
+![TV Debloater screenshot](docs/screenshot.png)
+
+## Safety model
+
+| Category | Color | Behavior |
+| --- | --- | --- |
+| **Recommended** | green | Safe to disable for most people |
+| **Risky** | orange | Extra confirmation required — can break casting, home screen, assistant |
+| **Protected** | red | Never disabled by the tool — core system packages |
+| **Unknown** | default | Not in the curated list; your call |
+
+Every operation is reversible. If something feels wrong, press **Restore all disabled** — the TV returns to its previous state.
+
+> ⚠️ If you disable a launcher (marked Risky), install a replacement launcher like [FLauncher](https://github.com/alfrix/flauncher) *first*, or the TV will boot to a blank home screen.
+
+## Command line
+
+```bash
+python "TV Debloater.pyw"          # launch the GUI
+python "TV Debloater.pyw" --selftest   # run built-in logic checks
+```
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `TV Debloater.pyw` | The entire application (single file, stdlib only) |
+| `settings.json` | Your preferences (created at runtime, git-ignored) |
+| `debloat_history.json` | Disabled-package history per TV — drives Restore all (git-ignored) |
+| `debloat.log` | Timestamped log of every action (git-ignored) |
+
+## Extending the curated list
+
+The `CURATED` dict at the top of `TV Debloater.pyw` maps package names to `(category, description)`:
+
+```python
+"com.tcl.appmarket2": ("recommended", "TCL app store"),
+"com.google.android.apps.tv.launcherx": ("risky", "Google TV home launcher — disables home screen!"),
+```
+
+Add your own packages there and they get classified automatically. Package names vary by model and region — packages that don't exist on your TV simply never appear.
+
+## Contributing
+
+PRs welcome! Things that would help:
+
+- Package lists from other TV brands (Samsung Tizen, LG webOS, Hisense VIDAA…)
+- Verified classifications from more TCL/Google TV models
+- Localization
+- Packaging as a standalone `.exe` (PyInstaller)
+
+## License
+
+[MIT](LICENSE) © 2026 lazside
+
+*Curated package data compiled from public sources: [llaumgui/TCL-debloater](https://gist.github.com/llaumgui/e39fdbafc920edacf42fdff6d8ab3a0a), [gaesa/TCLDebloater](https://github.com/gaesa/TCLDebloater), [chrissy-dev/debloat-tlc-android-tv](https://github.com/chrissy-dev/debloat-tlc-android-tv), [0x4f53](https://gist.github.com/0x4f53/27bee9a0069f7bd6a2aa9eb60bb10d1e), and the [Universal Android Debloater](https://github.com/Universal-Debloater-Alliance/universal-android-debloater-next-generation) project.*

@@ -4,6 +4,7 @@ Imports:  curated data from `packages`, persistence from `storage`.
 Entry point is `TV Debloater.pyw` (launcher).
 """
 
+import contextlib
 import csv
 import datetime
 import json
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
+import urllib.request
 import webbrowser
 from tkinter import filedialog, messagebox, ttk
 from typing import Literal
@@ -28,7 +30,7 @@ from .packages import (
 )
 from .storage import APP_DIR, LOG_PATH, Settings, load_history, save_history, stamp
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 APP_URL = "https://github.com/lazside/tv-debloater"
 
 # Past-tense log labels per batch action.
@@ -51,6 +53,16 @@ def human_bytes(n: str | int) -> str:
             return f"{size:.1f} {unit}" if size < 10 else f"{size:.0f} {unit}"
         size /= 1024
     return f"{size:.1f} TB"
+
+
+def parse_version(v: str) -> tuple[int, ...]:
+    out: list[int] = []
+    for x in v.strip().lstrip("vV").split("."):
+        try:
+            out.append(int(x))
+        except ValueError:
+            continue
+    return tuple(out)
 
 
 ADB_CANDIDATES = [
@@ -89,6 +101,10 @@ class DebloaterApp:
         root.title(f"TV Debloater v{APP_VERSION}")
         root.geometry("1020x720")
         root.minsize(820, 560)
+        icon = os.path.join(APP_DIR, "assets", "icon.ico")
+        if os.path.exists(icon):
+            with contextlib.suppress(tk.TclError):
+                root.iconbitmap(default=icon)
 
         menubar = tk.Menu(self.root)
         file_menu = tk.Menu(menubar, tearoff=0)
@@ -101,6 +117,14 @@ class DebloaterApp:
         file_menu.add_command(label="Exit", command=self.root.destroy)
         menubar.add_cascade(label="File", menu=file_menu)
         help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="How to set up the TV…", command=self.open_help)
+        help_menu.add_command(
+            label="Check for updates…",
+            command=lambda: threading.Thread(
+                target=self._check_updates, args=(True,), daemon=True
+            ).start(),
+        )
+        help_menu.add_separator()
         help_menu.add_command(label="About", command=self.open_about)
         menubar.add_cascade(label="Help", menu=help_menu)
         self.root.config(menu=menubar)
@@ -119,6 +143,10 @@ class DebloaterApp:
         self.log_msg(f"✔ adb: {self.adb}\nEnter the TV's IP and press Connect.")
         if self.settings.data["auto_connect"] and self.settings.data["ip"].strip():
             self.root.after(800, self.connect)
+        if self.settings.data["check_updates"]:
+            threading.Thread(
+                target=self._check_updates, args=(False,), daemon=True
+            ).start()
         self.root.after(100, self.drain)
 
     # ---------- UI construction ----------
@@ -783,6 +811,17 @@ class DebloaterApp:
                 self.log.see("end")
                 self.log.configure(state="disabled")
                 try:
+                    # Cap the log file so it never grows unbounded.
+                    self._log_lines = getattr(self, "_log_lines", 0) + 1
+                    if (
+                        self._log_lines % 200 == 0
+                        and os.path.exists(LOG_PATH)
+                        and os.path.getsize(LOG_PATH) > 512 * 1024
+                    ):
+                        with open(LOG_PATH, encoding="utf-8", errors="ignore") as f:
+                            tail = f.read()[-256 * 1024 :]
+                        with open(LOG_PATH, "w", encoding="utf-8") as f:
+                            f.write(tail)
                     with open(LOG_PATH, "a", encoding="utf-8") as f:
                         f.write(f"[{stamp()}] {payload}\n")
                 except OSError:
@@ -810,6 +849,27 @@ class DebloaterApp:
                 sel = self.tree.selection()
                 if sel and self.tree.set(sel[0], "pkg") == pkg:
                     self._show_details(pkg, self.details_cache.get(pkg))
+            elif kind == "updates":
+                latest, notify = payload
+                if latest == "error":
+                    if notify:
+                        messagebox.showwarning(
+                            "Check for updates", "Could not reach GitHub — are you offline?"
+                        )
+                    return
+                newer = parse_version(latest) > parse_version(APP_VERSION)
+                if newer:
+                    self.log_msg(f"ℹ Version {latest} is available (you have v{APP_VERSION}).")
+                    if notify and messagebox.askyesno(
+                        "Update available",
+                        f"TV Debloater {latest} is available (you have v{APP_VERSION}).\n\n"
+                        f"Open the release page?",
+                    ):
+                        webbrowser.open(f"{APP_URL}/releases/tag/{latest}")
+                elif notify:
+                    messagebox.showinfo(
+                        "Check for updates", f"You're up to date (v{APP_VERSION})."
+                    )
             elif kind == "done":
                 self.render()
                 self._set_busy(False)
@@ -1102,6 +1162,58 @@ class DebloaterApp:
         )
         self.tree.tag_configure("unknown", foreground=text)
 
+    # ---------- updates / help ----------
+    def _check_updates(self, notify: bool) -> None:
+        try:
+            req = urllib.request.Request(
+                "https://api.github.com/repos/lazside/tv-debloater/releases/latest",
+                headers={"User-Agent": "TV-Debloater"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            latest = data.get("tag_name", "")
+        except (OSError, ValueError):
+            self.q.put(("updates", ("error", notify)))
+            return
+        if latest:
+            self.q.put(("updates", (latest, notify)))
+
+    def open_help(self) -> None:
+        dark = self.settings.data["dark_theme"]
+        txt = "#e2e8f0" if dark else "#1e293b"
+        muted = "#94a3b8" if dark else "#64748b"
+        dlg = tk.Toplevel(self.root)
+        dlg.title("How to set up the TV")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.configure(bg=self._bg)
+        body = tk.Frame(dlg, bg=self._bg, padx=24, pady=16)
+        body.pack()
+        tk.Label(
+            body, bg=self._bg, fg=txt, font=("Segoe UI", 13, "bold"),
+            text="Connect your TV",
+        ).pack(anchor="w")
+        steps = [
+            "1. On the TV: Settings → About → click the build number 7 times",
+            "   (Developer options are now enabled).",
+            "2. Developer options → set ADB debugging to ON.",
+            "   (Android 12+ TVs may need 'Wireless debugging' on too.)",
+            "3. Note the TV's IP: Settings → Network → connection details.",
+            "4. Make sure the PC and TV are on the same Wi-Fi network.",
+            "5. Enter the TV's IP above and press Connect.",
+        ]
+        for s in steps:
+            tk.Label(body, bg=self._bg, fg=txt, font=("Segoe UI", 10), text=s).pack(
+                anchor="w", pady=1
+            )
+        tk.Label(
+            body, bg=self._bg, fg=muted, font=("Segoe UI", 9),
+            text="Everything is reversible — Restore all puts the TV back.",
+        ).pack(anchor="w", pady=(10, 0))
+        ttk.Button(dlg, text="Close", style="Accent.TButton", command=dlg.destroy).pack(
+            pady=(0, 12)
+        )
+
     # ---------- settings dialog ----------
     def open_settings(self) -> None:
         dlg = tk.Toplevel(self.root)
@@ -1137,6 +1249,10 @@ class DebloaterApp:
         ttk.Checkbutton(dlg, text="Dark theme", variable=dark_v).pack(
             anchor="w", padx=12, pady=2
         )
+        check_v = tk.BooleanVar(value=s["check_updates"])
+        ttk.Checkbutton(dlg, text="Check for updates on start", variable=check_v).pack(
+            anchor="w", padx=12, pady=2
+        )
 
         adb_f = ttk.Frame(dlg, padding=(10, 4))
         adb_f.pack(fill="x")
@@ -1162,6 +1278,7 @@ class DebloaterApp:
                     "allow_risky": risky_v.get(),
                     "dark_theme": dark_v.get(),
                     "adb_path": adb_v.get().strip(),
+                    "check_updates": check_v.get(),
                 }
             )
             self.settings.save()
@@ -1376,6 +1493,9 @@ def selftest() -> int:
     assert label_of("com.acme.random") == "random"
     assert human_bytes("1536") == "1.5 KB"
     assert PAST_TENSE["clear"] == "cleared"
+    expected = (1, 5, 0)
+    assert parse_version("v1.5.0") == expected
+    assert parse_version("2.10.3") > parse_version("2.9.9")
     p = os.path.join(tempfile.gettempdir(), "tvdebloat_selftest.json")
     try:
         s = Settings(path=p)

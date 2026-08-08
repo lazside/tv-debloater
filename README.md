@@ -33,6 +33,9 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 - ⌨️ **Shortcuts** — `Ctrl+F` filter, `F5`/`Ctrl+R` refresh, `Ctrl+D`/`Ctrl+E` disable/enable, `Ctrl+A` select all
 - 🖱️ **Double-click a row** to toggle it; right-click → refresh details
 - 🛠️ **Settings** — default IP, auto-connect, confirmations, warnings, adb path
+- 🔄 **Check for updates** — Help → Check for updates, or automatically on start (toggle in Settings)
+- 🖼️ **App icon** — for the window and the packaged exe
+- ❓ **In-app setup guide** — Help → "How to set up the TV"
 - 🖥️ **Device info** — model, Android version, package counts
 
 ## Requirements

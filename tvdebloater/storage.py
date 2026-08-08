@@ -31,6 +31,7 @@ class Settings:
         "dark_theme": False,
         "allow_risky": False,
         "adb_path": "",
+        "check_updates": True,
     }
 
     def __init__(self, path: str | None = None):

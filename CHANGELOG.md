@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.0] — 2026-08-08
+
+### Added
+
+- 🖼️ **App icon** — window + exe (indigo checkmark)
+- ❓ **How to set up the TV** help dialog (Help menu)
+- 🔄 **Check for updates** — Help menu or silently on start (settings toggle),
+  compares against GitHub releases, opens the release page when newer
+- 📦 **GitHub Actions release workflow** — building and attaching the exe is
+  now automatic on every `v*` tag push
+- 📝 Log file capped at 512 KB (keeps the last 256 KB)
+
 ## [1.4.0] — 2026-08-08
 
 ### Fixed

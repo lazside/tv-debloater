@@ -33,6 +33,65 @@ from .storage import APP_DIR, LOG_PATH, Settings, load_history, save_history, st
 APP_VERSION = "1.5.0"
 APP_URL = "https://github.com/lazside/tv-debloater"
 
+# ---------- theme ------------------------------------------------------------
+# Every color the UI uses comes from one of these two tables, so the ttk styles
+# and the hand-built tk dialogs can never drift apart again. Both tables share
+# the same keys; `apply_theme()` picks one and stores it as `self._c`.
+FONT = "Segoe UI"
+MONO_FONT = "Consolas"
+
+LIGHT = {
+    "bg": "#f4f6fb",  # app canvas
+    "surface": "#ffffff",  # cards, inputs, rows
+    "surface_alt": "#eef1f8",  # toolbars / subtle fills
+    "border": "#e4e7f0",
+    "border_strong": "#d5dae7",
+    "divider": "#e8ebf3",
+    "text": "#1b2233",
+    "muted": "#6b7489",
+    "accent": "#4f46e5",
+    "accent_hover": "#4338ca",
+    "accent_press": "#3730a3",
+    "accent_disabled": "#c5c9f4",
+    "on_accent": "#ffffff",
+    "sel_bg": "#e7e9ff",  # soft indigo tint, not a wall of color
+    "sel_fg": "#312e81",
+    "heading_bg": "#fafbfe",
+    "heading_fg": "#7a8299",
+    "hover_bg": "#eef1f8",
+    "log_bg": "#fbfcfe",
+    "recommended": "#0f7b52",
+    "risky": "#b45309",
+    "protected": "#d92d20",
+    "unknown": "#1b2233",
+}
+
+DARK = {
+    "bg": "#0f172a",
+    "surface": "#1e293b",
+    "surface_alt": "#263449",
+    "border": "#334155",
+    "border_strong": "#475569",
+    "divider": "#334155",
+    "text": "#e2e8f0",
+    "muted": "#94a3b8",
+    "accent": "#6366f1",
+    "accent_hover": "#818cf8",
+    "accent_press": "#4f46e5",
+    "accent_disabled": "#3730a3",
+    "on_accent": "#ffffff",
+    "sel_bg": "#4338ca",
+    "sel_fg": "#ffffff",
+    "heading_bg": "#1e293b",
+    "heading_fg": "#94a3b8",
+    "hover_bg": "#263449",
+    "log_bg": "#16203a",
+    "recommended": "#4ade80",
+    "risky": "#fb923c",
+    "protected": "#f87171",
+    "unknown": "#e2e8f0",
+}
+
 # Past-tense log labels per batch action.
 PAST_TENSE = {
     "disable": "disabled",
@@ -90,17 +149,22 @@ class DebloaterApp:
         self.versions: dict[str, str] = {}
         self.system: set[str] = set()
         self.details_cache: dict[str, dict[str, str]] = {}
-        self.sort_key = "app"
-        self.sort_rev = False
+        self.sort_key = str(self.settings.data.get("sort_key") or "app")
+        self.sort_rev = bool(self.settings.data.get("sort_rev"))
         self.busy = False
+        self.cancel = threading.Event()  # Cancel button: workers stop between packages
+        self.undo: list[tuple[str, str]] = []  # last batch: [(pkg, "disable"|"enable")]
         self.q: queue.Queue[tuple] = queue.Queue()
         self._info_text: str | None = None
         self._pending_refresh = False
+        self._details_seq = 0  # stale-detail guard: newest selection wins
+        self._log_lines = 0
         self.last_refresh = ""
 
         root.title(f"TV Debloater v{APP_VERSION}")
-        root.geometry("1020x720")
+        root.geometry(str(self.settings.data.get("window") or "1020x720"))
         root.minsize(820, 560)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         icon = os.path.join(APP_DIR, "assets", "icon.ico")
         if os.path.exists(icon):
             with contextlib.suppress(tk.TclError):
@@ -112,10 +176,30 @@ class DebloaterApp:
         file_menu.add_command(label="Export report (CSV)…", command=self.export_csv)
         file_menu.add_command(label="Import list…", command=self.import_list)
         file_menu.add_separator()
+        file_menu.add_command(label="Restart adb server", command=self.restart_adb)
+        file_menu.add_command(label="Open log file", command=self.open_log)
+        file_menu.add_command(label="Clear log", command=self.clear_log)
+        file_menu.add_separator()
         file_menu.add_command(label="Settings…", command=self.open_settings)
         file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.root.destroy)
+        file_menu.add_command(label="Exit", command=self.on_close)
         menubar.add_cascade(label="File", menu=file_menu)
+        edit_menu = tk.Menu(menubar, tearoff=0)
+        edit_menu.add_command(
+            label="Undo last action", command=self.undo_last, accelerator="Ctrl+Z"
+        )
+        edit_menu.add_separator()
+        edit_menu.add_command(
+            label="Select all", command=self.select_all, accelerator="Ctrl+A"
+        )
+        edit_menu.add_command(label="Select recommended", command=self.select_recommended)
+        edit_menu.add_command(label="Select disabled", command=self.select_disabled)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Clear filters", command=self.clear_filters)
+        edit_menu.add_command(
+            label="Copy package ID", command=self.copy_pkg, accelerator="Ctrl+C"
+        )
+        menubar.add_cascade(label="Edit", menu=edit_menu)
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="How to set up the TV…", command=self.open_help)
         help_menu.add_command(
@@ -133,6 +217,9 @@ class DebloaterApp:
         self._bind_shortcuts()
         self.apply_theme()
         self._set_busy(False)
+        # Start the queue pump *before* any early return: otherwise a missing
+        # adb.exe would leave the error message sitting in the queue forever.
+        self.root.after(100, self.drain)
 
         if not self.adb:
             self._info("adb NOT FOUND — download platform-tools, see README.md")
@@ -147,17 +234,16 @@ class DebloaterApp:
             threading.Thread(
                 target=self._check_updates, args=(False,), daemon=True
             ).start()
-        self.root.after(100, self.drain)
 
     # ---------- UI construction ----------
     def _build_ui(self) -> None:
         # Connection toolbar
-        top = ttk.Frame(self.root, padding=(12, 10, 12, 4))
+        top = ttk.Frame(self.root, padding=(16, 14, 16, 6))
         top.pack(fill="x")
         ttk.Label(top, text="TV IP:").pack(side="left")
         self.ip_var = tk.StringVar(value=self.settings.data["ip"])
         ttk.Entry(top, textvariable=self.ip_var, width=18).pack(
-            side="left", padx=(6, 4)
+            side="left", padx=(6, 8)
         )
         self.btn_connect = ttk.Button(
             top, text="Connect", style="Accent.TButton", command=self.connect
@@ -178,14 +264,14 @@ class DebloaterApp:
         self.btn_settings = ttk.Button(top, text="Settings", command=self.open_settings)
         self.btn_settings.pack(side="right")
         # Package toolbar
-        tools = ttk.Frame(self.root, padding=(12, 2, 12, 8))
+        tools = ttk.Frame(self.root, padding=(16, 4, 16, 10))
         tools.pack(fill="x")
         ttk.Label(tools, text="Filter:").pack(side="left")
         self.filter_var = tk.StringVar()
         self.filter_entry = ttk.Entry(tools, textvariable=self.filter_var, width=22)
-        self.filter_entry.pack(side="left", padx=(6, 4))
+        self.filter_entry.pack(side="left", padx=(6, 8))
         self.filter_var.trace_add("write", lambda *_: self.render())
-        ttk.Label(tools, text="Category:").pack(side="left", padx=(12, 4))
+        ttk.Label(tools, text="Category:").pack(side="left", padx=(16, 6))
         self.cat_var = tk.StringVar(value="All")
         self.cat_combo = ttk.Combobox(
             tools,
@@ -199,11 +285,11 @@ class DebloaterApp:
         self.sys_only = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             tools, text="System only", variable=self.sys_only, command=self.render
-        ).pack(side="left", padx=(12, 0))
+        ).pack(side="left", padx=(16, 0))
         self.btn_clearf = ttk.Button(
             tools, text="Clear filters", command=self.clear_filters
         )
-        self.btn_clearf.pack(side="left", padx=(8, 0))
+        self.btn_clearf.pack(side="left", padx=(10, 0))
         self.btn_rec = ttk.Button(
             tools,
             text="Select recommended",
@@ -214,11 +300,11 @@ class DebloaterApp:
         self.btn_all = ttk.Button(
             tools, text="Select all", command=self.select_all, state="disabled"
         )
-        self.btn_all.pack(side="right", padx=4)
+        self.btn_all.pack(side="right", padx=6)
 
         # Package list card
         self._card = tk.Frame(self.root, highlightthickness=1)
-        self._card.pack(fill="both", expand=True, padx=12)
+        self._card.pack(fill="both", expand=True, padx=16, pady=(0, 2))
         self.tree = ttk.Treeview(
             self._card,
             columns=("app", "pkg", "version", "status", "cat"),
@@ -237,7 +323,11 @@ class DebloaterApp:
             self._heading_text[col] = text
             self.tree.heading(col, text=text, command=lambda c=col: self.sort_by(c))
             self.tree.column(col, width=width, anchor=anchor)
-        self.tree.pack(fill="both", expand=True, padx=1, pady=1)
+        # The list routinely holds 100+ packages — give it a real scrollbar.
+        self.vsb = ttk.Scrollbar(self._card, orient="vertical", command=self.tree.yview)
+        self.vsb.pack(side="right", fill="y", padx=(0, 1), pady=1)
+        self.tree.configure(yscrollcommand=self.vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(1, 0), pady=1)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Button-3>", self.on_right_click)
         self.tree.bind("<Double-1>", self.on_double_click)
@@ -253,7 +343,7 @@ class DebloaterApp:
         self.ctx.add_command(label="Copy package ID", command=self.copy_pkg)
 
         # Action toolbar
-        actions = ttk.Frame(self.root, padding=(12, 10))
+        actions = ttk.Frame(self.root, padding=(16, 12, 16, 4))
         actions.pack(fill="x")
         self.btn_disable = ttk.Button(
             actions,
@@ -269,11 +359,11 @@ class DebloaterApp:
             command=lambda: self.toggle(True),
             state="disabled",
         )
-        self.btn_enable.pack(side="left", padx=4)
+        self.btn_enable.pack(side="left", padx=6)
         self.btn_clear = ttk.Button(
             actions, text="Clear data", command=self.clear_data, state="disabled"
         )
-        self.btn_clear.pack(side="left", padx=4)
+        self.btn_clear.pack(side="left", padx=6)
         self.btn_restore = ttk.Button(
             actions,
             text="Restore all disabled",
@@ -287,7 +377,7 @@ class DebloaterApp:
             command=self.toggle_store,
             state="disabled",
         )
-        self.btn_store.pack(side="left", padx=4)
+        self.btn_store.pack(side="left", padx=6)
         self.btn_allrec = ttk.Button(
             actions,
             text="Disable all recommended",
@@ -297,7 +387,7 @@ class DebloaterApp:
         self.btn_allrec.pack(side="right")
 
         # Details panel (selected package info)
-        self.det = ttk.Frame(self.root, padding=(12, 2))
+        self.det = ttk.Frame(self.root, padding=(16, 4))
         self.det.pack(fill="x")
         self.det_vars: dict[str, tk.StringVar] = {}
         fields = [
@@ -316,20 +406,23 @@ class DebloaterApp:
             var = tk.StringVar(value="—")
             self.det_vars[name] = var
             cell = ttk.Frame(self.det)
-            cell.grid(row=i // 5, column=i % 5, sticky="w", padx=(0, 18))
-            ttk.Label(cell, text=f"{name}:", style="Status.TLabel").pack(side="left")
-            ttk.Label(cell, textvariable=var).pack(side="left")
+            cell.grid(row=i // 5, column=i % 5, sticky="w", padx=(0, 22), pady=1)
+            ttk.Label(cell, text=f"{name}:", style="Field.TLabel").pack(side="left")
+            ttk.Label(cell, textvariable=var).pack(side="left", padx=(4, 0))
 
         # Log + status
-        ttk.Separator(self.root).pack(fill="x", padx=12)
+        ttk.Separator(self.root).pack(fill="x", padx=16)
+        ttk.Label(
+            self.root, text="Activity log", style="Field.TLabel", padding=(16, 10, 16, 0)
+        ).pack(fill="x")
         self.log = tk.Text(self.root, height=7, state="disabled", wrap="word")
-        self.log.pack(fill="x", padx=12, pady=(8, 2))
+        self.log.pack(fill="x", padx=16, pady=(4, 4))
         self.status_var = tk.StringVar(value="Not connected")
         ttk.Label(
             self.root,
             textvariable=self.status_var,
             style="Status.TLabel",
-            padding=(12, 2, 12, 8),
+            padding=(16, 2, 16, 10),
         ).pack(fill="x")
 
     # ---------- adb helpers ----------
@@ -803,6 +896,10 @@ class DebloaterApp:
 
     # ---------- rendering ----------
     def drain(self) -> None:
+        # Re-arm the pump *first*: several branches below bail out early, and a
+        # stray `return` used to kill the message loop for the rest of the
+        # session (the log, status bar and "connected" events all go silent).
+        self.root.after(100, self.drain)
         while not self.q.empty():
             kind, payload = self.q.get_nowait()
             if kind == "log":
@@ -856,7 +953,7 @@ class DebloaterApp:
                         messagebox.showwarning(
                             "Check for updates", "Could not reach GitHub — are you offline?"
                         )
-                    return
+                    continue
                 newer = parse_version(latest) > parse_version(APP_VERSION)
                 if newer:
                     self.log_msg(f"ℹ Version {latest} is available (you have v{APP_VERSION}).")
@@ -876,7 +973,6 @@ class DebloaterApp:
                 if self._pending_refresh:
                     self._pending_refresh = False
                     self.refresh()
-        self.root.after(100, self.drain)
 
     def _apply_history(self, pkg: str, enabled: bool) -> None:
         entry = self.history.setdefault(self.serial or "", [])
@@ -1010,84 +1106,101 @@ class DebloaterApp:
         self._update_status()
 
     def apply_theme(self) -> None:
-        dark = self.settings.data["dark_theme"]
+        """(Re)apply the light/dark palette to the whole window.
+
+        Every color comes from the LIGHT / DARK tables at the top of this
+        module, so re-theming can never leave a widget on a stale color.
+        """
+        c = self._c = dict(DARK if self.settings.data["dark_theme"] else LIGHT)
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        font = "Segoe UI"
+        font = FONT
+        bg, surface, border, text, muted = (
+            c["bg"],
+            c["surface"],
+            c["border"],
+            c["text"],
+            c["muted"],
+        )
+        accent, accent_hover, accent_dis = (
+            c["accent"],
+            c["accent_hover"],
+            c["accent_disabled"],
+        )
+        heading_bg, hover_bg = c["heading_bg"], c["hover_bg"]
 
-        if dark:
-            bg, surface, border, text, muted = (
-                "#0f172a",
-                "#1e293b",
-                "#334155",
-                "#e2e8f0",
-                "#94a3b8",
-            )
-            accent, accent_hover, accent_dis = "#6366f1", "#818cf8", "#3730a3"
-            heading_bg, hover_bg = "#1e293b", "#263449"
-        else:
-            bg, surface, border, text, muted = (
-                "#f5f7fa",
-                "#ffffff",
-                "#e2e8f0",
-                "#1e293b",
-                "#64748b",
-            )
-            accent, accent_hover, accent_dis = "#4f46e5", "#4338ca", "#c7d2fe"
-            heading_bg, hover_bg = "#f8fafc", "#eef2f7"
-
-        self._bg = bg
         self.root.configure(bg=bg)
-        self._card.configure(bg=surface, highlightbackground=border)
+        self._card.configure(
+            bg=surface,
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=border,
+        )
 
+        # ----- type & structure -----
         style.configure(".", font=(font, 10))
         style.configure("TFrame", background=bg)
         style.configure("TLabel", background=bg, foreground=text)
+        style.configure("Muted.TLabel", background=bg, foreground=muted)
+        style.configure("Field.TLabel", background=bg, foreground=muted, font=(font, 9))
         style.configure("Status.TLabel", background=bg, foreground=muted)
         style.configure("TCheckbutton", background=bg, foreground=text, focuscolor=bg)
+        style.map(
+            "TCheckbutton",
+            background=[("active", bg)],
+            indicatorcolor=[("selected", accent), ("!selected", surface)],
+        )
+        style.configure("TSeparator", background=c["divider"])
 
-        # Flat outline buttons
+        # ----- buttons: quiet outline by default, filled indigo for the primary -----
         style.configure(
             "TButton",
             background=surface,
             foreground=text,
-            bordercolor=border,
+            bordercolor=c["border_strong"],
             lightcolor=surface,
             darkcolor=surface,
+            focuscolor=bg,
             borderwidth=1,
+            relief="flat",
             padding=(14, 7),
         )
         style.map(
             "TButton",
             background=[("pressed", hover_bg), ("active", hover_bg), ("disabled", bg)],
             foreground=[("disabled", muted)],
+            bordercolor=[("disabled", border)],
         )
-        # Filled accent primary buttons
         style.configure(
             "Accent.TButton",
             background=accent,
-            foreground="#ffffff",
+            foreground=c["on_accent"],
             bordercolor=accent,
             lightcolor=accent,
             darkcolor=accent,
+            focuscolor=accent,
             font=(font, 10, "bold"),
             padding=(18, 7),
         )
         style.map(
             "Accent.TButton",
             background=[
-                ("pressed", accent_hover),
+                ("pressed", c["accent_press"]),
                 ("active", accent_hover),
                 ("disabled", accent_dis),
             ],
-            foreground=[("disabled", "#ffffff")],
+            bordercolor=[("disabled", accent_dis)],
+            foreground=[("disabled", c["on_accent"])],
         )
 
-        # Inputs with accent focus ring
+        # ----- inputs with an accent focus ring -----
         style.configure(
             "TEntry",
             fieldbackground=surface,
             foreground=text,
+            insertcolor=text,
+            selectbackground=c["sel_bg"],
+            selectforeground=c["sel_fg"],
             bordercolor=border,
             lightcolor=surface,
             darkcolor=surface,
@@ -1100,6 +1213,8 @@ class DebloaterApp:
             fieldbackground=surface,
             foreground=text,
             arrowcolor=muted,
+            selectbackground=c["sel_bg"],
+            selectforeground=c["sel_fg"],
             bordercolor=border,
             lightcolor=surface,
             darkcolor=surface,
@@ -1108,59 +1223,80 @@ class DebloaterApp:
         )
         style.map("TCombobox", bordercolor=[("focus", accent)])
 
-        # Package list
+        # ----- package list: a soft tinted selection beats a wall of color -----
         style.configure(
             "Treeview",
             background=surface,
             fieldbackground=surface,
             foreground=text,
-            rowheight=30,
+            rowheight=32,
             borderwidth=0,
         )
         style.map(
             "Treeview",
-            background=[("selected", accent)],
-            foreground=[("selected", "#ffffff")],
+            background=[("selected", c["sel_bg"])],
+            foreground=[("selected", c["sel_fg"])],
         )
         style.configure(
             "Treeview.Heading",
             background=heading_bg,
-            foreground=muted,
+            foreground=c["heading_fg"],
             font=(font, 9, "bold"),
             relief="flat",
-            padding=(8, 9),
+            padding=(10, 10),
         )
         style.map("Treeview.Heading", background=[("active", hover_bg)])
         style.layout(
             "Treeview", [("Treeview.treearea", {"sticky": "nswe"})]
         )  # no dotted focus border
 
-        # Log
-        self.log.configure(
-            bg=surface,
-            fg=text,
-            insertbackground=text,
-            highlightthickness=1,
-            highlightbackground=border,
-            highlightcolor=border,
-            font=("Consolas", 9),
+        # Slim themed scrollbar so the list doesn't look half-finished.
+        style.configure(
+            "Vertical.TScrollbar",
+            background=c["surface_alt"],
+            troughcolor=surface,
+            bordercolor=surface,
+            arrowcolor=muted,
+            lightcolor=c["surface_alt"],
+            darkcolor=c["surface_alt"],
             relief="flat",
-            padx=6,
-            pady=4,
+            borderwidth=0,
+            arrowsize=12,
+        )
+        style.map(
+            "Vertical.TScrollbar",
+            background=[("pressed", c["border_strong"]), ("active", c["border_strong"])],
         )
 
-        self.tree.tag_configure(
-            "recommended", foreground="#15803d" if not dark else "#4ade80"
+        # ----- log -----
+        self.log.configure(
+            bg=c["log_bg"],
+            fg=text,
+            insertbackground=text,
+            selectbackground=c["sel_bg"],
+            selectforeground=c["sel_fg"],
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=c["border_strong"],
+            font=(MONO_FONT, 9),
+            relief="flat",
+            padx=8,
+            pady=6,
         )
+
+        # ----- category colors -----
+        self.tree.tag_configure("recommended", foreground=c["recommended"])
+        self.tree.tag_configure("risky", foreground=c["risky"])
         self.tree.tag_configure(
-            "risky", foreground="#c2410c" if not dark else "#fb923c"
+            "protected", foreground=c["protected"], font=(font, 10, "bold")
         )
-        self.tree.tag_configure(
-            "protected",
-            foreground="#dc2626" if not dark else "#f87171",
-            font=(font, 10, "bold"),
-        )
-        self.tree.tag_configure("unknown", foreground=text)
+        self.tree.tag_configure("unknown", foreground=c["unknown"])
+
+        # The combobox popdown is a plain tk listbox — it needs theming as well.
+        self.root.option_add("*TCombobox*Listbox.background", surface)
+        self.root.option_add("*TCombobox*Listbox.foreground", text)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", accent)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", c["on_accent"])
 
     # ---------- updates / help ----------
     def _check_updates(self, notify: bool) -> None:
@@ -1178,19 +1314,26 @@ class DebloaterApp:
         if latest:
             self.q.put(("updates", (latest, notify)))
 
+    # ---------- dialogs ----------
+    def _center_dialog(self, dlg: tk.Toplevel) -> None:
+        """Center a dialog over the main window, letting Tk size it to content."""
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+        dlg.geometry(f"+{x}+{y}")
+
     def open_help(self) -> None:
-        dark = self.settings.data["dark_theme"]
-        txt = "#e2e8f0" if dark else "#1e293b"
-        muted = "#94a3b8" if dark else "#64748b"
+        c = self._c
         dlg = tk.Toplevel(self.root)
         dlg.title("How to set up the TV")
         dlg.transient(self.root)
         dlg.resizable(False, False)
-        dlg.configure(bg=self._bg)
-        body = tk.Frame(dlg, bg=self._bg, padx=24, pady=16)
+        dlg.configure(bg=c["bg"])
+        body = tk.Frame(dlg, bg=c["bg"], padx=26, pady=20)
         body.pack()
         tk.Label(
-            body, bg=self._bg, fg=txt, font=("Segoe UI", 13, "bold"),
+            body, bg=c["bg"], fg=c["text"], font=(FONT, 13, "bold"),
             text="Connect your TV",
         ).pack(anchor="w")
         steps = [
@@ -1203,16 +1346,17 @@ class DebloaterApp:
             "5. Enter the TV's IP above and press Connect.",
         ]
         for s in steps:
-            tk.Label(body, bg=self._bg, fg=txt, font=("Segoe UI", 10), text=s).pack(
+            tk.Label(body, bg=c["bg"], fg=c["text"], font=(FONT, 10), text=s).pack(
                 anchor="w", pady=1
             )
         tk.Label(
-            body, bg=self._bg, fg=muted, font=("Segoe UI", 9),
+            body, bg=c["bg"], fg=c["muted"], font=(FONT, 9),
             text="Everything is reversible — Restore all puts the TV back.",
         ).pack(anchor="w", pady=(10, 0))
         ttk.Button(dlg, text="Close", style="Accent.TButton", command=dlg.destroy).pack(
-            pady=(0, 12)
+            pady=(0, 14)
         )
+        self._center_dialog(dlg)
 
     # ---------- settings dialog ----------
     def open_settings(self) -> None:
@@ -1220,14 +1364,13 @@ class DebloaterApp:
         dlg.title("Settings")
         dlg.transient(self.root)
         dlg.grab_set()
-        dlg.geometry("420x300")
-        dlg.configure(bg=self._bg)
+        dlg.configure(bg=self._c["bg"])
         s = self.settings.data
 
         def row(label: str, widget) -> None:
-            f = ttk.Frame(dlg, padding=(10, 4))
+            f = ttk.Frame(dlg, padding=(16, 6))
             f.pack(fill="x")
-            ttk.Label(f, text=label, width=22).pack(side="left")
+            ttk.Label(f, text=label, width=24).pack(side="left")
             widget.pack(side="left", fill="x", expand=True)
 
         ip_v = tk.StringVar(value=s["ip"])
@@ -1235,28 +1378,28 @@ class DebloaterApp:
 
         auto_v = tk.BooleanVar(value=s["auto_connect"])
         ttk.Checkbutton(dlg, text="Auto-connect on start", variable=auto_v).pack(
-            anchor="w", padx=12, pady=2
+            anchor="w", padx=16, pady=3
         )
         conf_v = tk.BooleanVar(value=s["confirm"])
         ttk.Checkbutton(dlg, text="Ask before every operation", variable=conf_v).pack(
-            anchor="w", padx=12, pady=2
+            anchor="w", padx=16, pady=3
         )
         risky_v = tk.BooleanVar(value=s["allow_risky"])
         ttk.Checkbutton(
             dlg, text="Allow risky packages without extra warning", variable=risky_v
-        ).pack(anchor="w", padx=12, pady=2)
+        ).pack(anchor="w", padx=16, pady=3)
         dark_v = tk.BooleanVar(value=s["dark_theme"])
         ttk.Checkbutton(dlg, text="Dark theme", variable=dark_v).pack(
-            anchor="w", padx=12, pady=2
+            anchor="w", padx=16, pady=3
         )
         check_v = tk.BooleanVar(value=s["check_updates"])
         ttk.Checkbutton(dlg, text="Check for updates on start", variable=check_v).pack(
-            anchor="w", padx=12, pady=2
+            anchor="w", padx=16, pady=3
         )
 
-        adb_f = ttk.Frame(dlg, padding=(10, 4))
+        adb_f = ttk.Frame(dlg, padding=(16, 8, 16, 4))
         adb_f.pack(fill="x")
-        ttk.Label(adb_f, text="adb path (optional):", width=22).pack(side="left")
+        ttk.Label(adb_f, text="adb path (optional):", width=24).pack(side="left")
         adb_v = tk.StringVar(value=s["adb_path"])
         ttk.Entry(adb_f, textvariable=adb_v, width=20).pack(
             side="left", fill="x", expand=True
@@ -1267,7 +1410,7 @@ class DebloaterApp:
             if p:
                 adb_v.set(p)
 
-        ttk.Button(adb_f, text="Browse", command=browse).pack(side="left", padx=4)
+        ttk.Button(adb_f, text="Browse", command=browse).pack(side="left", padx=6)
 
         def save() -> None:
             s.update(
@@ -1289,7 +1432,10 @@ class DebloaterApp:
             dlg.destroy()
             self.log_msg("Settings saved.")
 
-        ttk.Button(dlg, text="Save", style="Accent.TButton", command=save).pack(pady=10)
+        ttk.Button(dlg, text="Save", style="Accent.TButton", command=save).pack(
+            pady=(6, 14)
+        )
+        self._center_dialog(dlg)
 
     # ---------- export / import ----------
     def export_list(self) -> None:
@@ -1423,51 +1569,49 @@ class DebloaterApp:
             )
 
     def open_about(self) -> None:
-        dark = self.settings.data["dark_theme"]
-        txt = "#e2e8f0" if dark else "#1e293b"
-        muted = "#94a3b8" if dark else "#64748b"
-        accent = "#818cf8" if dark else "#4f46e5"
+        c = self._c
         dlg = tk.Toplevel(self.root)
         dlg.title("About TV Debloater")
         dlg.transient(self.root)
         dlg.resizable(False, False)
-        dlg.configure(bg=self._bg)
-        body = tk.Frame(dlg, bg=self._bg, padx=24, pady=16)
+        dlg.configure(bg=c["bg"])
+        body = tk.Frame(dlg, bg=c["bg"], padx=30, pady=22)
         body.pack()
         tk.Label(
             body,
-            bg=self._bg,
-            fg=txt,
-            font=("Segoe UI", 14, "bold"),
+            bg=c["bg"],
+            fg=c["text"],
+            font=(FONT, 14, "bold"),
             text=f"TV Debloater v{APP_VERSION}",
         ).pack()
         tk.Label(
             body,
-            bg=self._bg,
-            fg=muted,
-            font=("Segoe UI", 9),
+            bg=c["bg"],
+            fg=c["muted"],
+            font=(FONT, 9),
             text="Android TV / TCL TV debloater over adb — reversible, safe.",
         ).pack(pady=(4, 12))
         tk.Label(
             body,
-            bg=self._bg,
-            fg=txt,
-            font=("Segoe UI", 9),
+            bg=c["bg"],
+            fg=c["text"],
+            font=(FONT, 9),
             text="MIT License © 2026 lazside",
         ).pack()
         link = tk.Label(
             body,
-            bg=self._bg,
-            fg=accent,
-            font=("Segoe UI", 9, "underline"),
+            bg=c["bg"],
+            fg=c["accent"],
+            font=(FONT, 9, "underline"),
             cursor="hand2",
             text=APP_URL,
         )
         link.pack(pady=(2, 10))
         link.bind("<Button-1>", lambda _e: webbrowser.open(APP_URL))
         ttk.Button(dlg, text="Close", style="Accent.TButton", command=dlg.destroy).pack(
-            pady=(0, 12)
+            pady=(0, 14)
         )
+        self._center_dialog(dlg)
 
 
 # ---- Self-test --------------------------------------------------------------

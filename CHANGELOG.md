@@ -1,5 +1,39 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- 🎨 **Light theme rebuilt.** Every color now lives in one `LIGHT` / `DARK`
+  table (`app.py`) instead of being re-declared in each style and dialog:
+  cooler canvas, softer indigo row selection instead of a solid color block,
+  deeper "Recommended" green and calmer "Risky" amber, taller rows, roomier
+  toolbars, an "Activity log" label, and a themed scrollbar
+- 🪟 Help / About / Settings dialogs pull their colors from the same palette and
+  size themselves to their content, centered over the window
+- 🧹 Removed the now-unused `self._bg` attribute
+- 📸 `docs/screenshot.png` re-shot for the new light theme
+
+### Added
+
+- Vertical scrollbar for the package list
+
+### Fixed
+
+- **The UI could go permanently silent.** `drain()` used `return` on the
+  "update check failed (offline)" branch, which exited the message pump for the
+  rest of the session — log lines, the status bar and "connected" events all
+  froze. The pump now re-arms itself at the top of `drain()`
+- **"adb not found" was invisible.** The queue pump was started *after* the
+  early return for a missing `adb.exe`, so the error never reached the log or
+  the status bar
+- Settings dialog no longer clips its Save button (`420x300` fixed geometry
+  removed; the window now fits its content)
+- 📄 README claimed Python 3.8+; the code needs 3.10+ (`X | Y` annotations)
+- 📄 README's code blocks were closed with a *```text* fence, which is not a
+  valid closing fence — three blocks rendered wrong on GitHub
+- 🔢 `pyproject.toml` version (1.1.0) had drifted from `APP_VERSION` (1.5.0)
+
 ## [1.5.0] — 2026-08-08
 
 ### Added

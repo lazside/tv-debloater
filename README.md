@@ -28,7 +28,8 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 - 🔀 **Sortable columns** — click any header to sort
 - 🖱️ **Right-click context menu** — disable / enable / force-stop / clear data / copy package ID
 - 🎚️ **Disabled only / System only filters** — plus a one-click Clear filters button
-- 🎨 **Modern light & dark themes**, filter by name or category, "Select recommended" bulk mode
+- ↕️ **Scrollable package list** with a themed scrollbar
+- 🎨 **Refined light & dark themes**, filter by name or category, "Select recommended" bulk mode
 - ⚡ **Fast** — adb runs hidden (no console flashes), package details cached
 - ⌨️ **Shortcuts** — `Ctrl+F` filter, `F5`/`Ctrl+R` refresh, `Ctrl+D`/`Ctrl+E` disable/enable, `Ctrl+A` select all
 - 🖱️ **Double-click a row** to toggle it; right-click → refresh details
@@ -40,7 +41,7 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 
 ## Requirements
 
-- **Python 3.8+** (uses only the standard library — tkinter, json, subprocess)
+- **Python 3.10+** (standard library only — tkinter, json, subprocess, urllib)
 - **adb** (Android platform-tools) — [download here](https://developer.android.com/tools/releases/platform-tools) and put `adb.exe` on PATH, in `C:\platform-tools`, or next to the script (auto-detected)
 - A TCL / Google TV / Android TV with **Developer options → ADB debugging** enabled
 
@@ -71,7 +72,7 @@ Every operation is reversible. If something feels wrong, press **Restore all dis
 ```bash
 python "TV Debloater.pyw"          # launch the GUI
 python "TV Debloater.pyw" --selftest   # run built-in logic checks
-```text
+```
 
 ## Files
 
@@ -83,7 +84,7 @@ tvdebloater/
   storage.py          settings + history persistence
 pyproject.toml        project metadata (also drives Pyright)
 docs/screenshot.png   UI screenshot for the README
-```text
+```
 
 | Runtime file | Purpose |
 | --- | --- |
@@ -96,7 +97,7 @@ Build the `.exe`:
 ```bash
 pip install pyinstaller
 pyinstaller --onefile --windowed --name "TV Debloater" "TV Debloater.pyw"
-```text
+```
 
 ## Extending the curated list
 
@@ -105,7 +106,7 @@ The `CURATED` dict at the top of `tvdebloater/packages.py` maps package names to
 ```python
 "com.tcl.appmarket2": ("recommended", "TCL app store"),
 "com.google.android.apps.tv.launcherx": ("risky", "Google TV home launcher — disables home screen!"),
-```text
+```
 
 Add your own packages there and they get classified automatically. Package names vary by model and region — packages that don't exist on your TV simply never appear.
 

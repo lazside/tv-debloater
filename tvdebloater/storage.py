@@ -32,6 +32,10 @@ class Settings:
         "allow_risky": False,
         "adb_path": "",
         "check_updates": True,
+        # Window + view state, written on close and on every sort change.
+        "window": "1020x720",
+        "sort_key": "app",
+        "sort_rev": False,
     }
 
     def __init__(self, path: str | None = None):

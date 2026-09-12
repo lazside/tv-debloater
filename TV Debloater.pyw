@@ -5,8 +5,11 @@ Application logic lives in the `tvdebloater` package:
     app      — tkinter GUI + adb logic
     packages — curated package safety data
     storage  — settings + history persistence
+    smoke    — headless UI smoke test (no TV required)
 
-Run:  double-click this file, or:  python "TV Debloater.pyw"   (--selftest for checks)
+Run:  double-click this file, or:  python "TV Debloater.pyw"
+      python "TV Debloater.pyw" --selftest   # logic checks
+      python "TV Debloater.pyw" --smoke      # off-screen UI smoke test
 """
 
 import os
@@ -20,6 +23,11 @@ def main() -> int:
         from tvdebloater.app import selftest
 
         return selftest()
+
+    if "--smoke" in sys.argv:
+        from tvdebloater.smoke import run_smoke
+
+        return run_smoke()
 
     import tkinter as tk
 

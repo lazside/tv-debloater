@@ -18,6 +18,7 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 - 🛡️ **Protected packages** — Play Services, Settings, core TCL services and launchers are hard-blocked
 - 🏷️ **Curated categories** — every known package is classified as *Recommended*, *Risky*, or *Protected* (from real TCL/Google TV debloat lists)
 - ⚠️ **Risky warnings** — casting, launcher and assistant packages demand an extra confirmation
+- ↩️ **Undo last action** — `Ctrl+Z` reverses the batch you just ran, package by package
 - ↩️ **Restore all disabled** — every action is logged to `debloat_history.json`; one button puts the TV back exactly as you found it
 - 📦 **Export / Import** — save your disabled list and re-apply it to another TV
 - 📄 **CSV report export** — full package inventory (app, version, state, category, system)
@@ -25,13 +26,17 @@ Smart TVs ship with dozens of apps you never asked for: storefronts, telemetry, 
 - 📊 **Live stats** — total / disabled / recommended / risky counts in the status bar
 - ℹ️ **Package details panel** — select any app to see version, install/update dates, size, UID, system & running state (from `dumpsys package`)
 - 📝 **Friendly app names + version column** for every package
-- 🔀 **Sortable columns** — click any header to sort
+- 🔀 **Sortable columns** — click any header to sort; the choice is remembered
 - 🖱️ **Right-click context menu** — disable / enable / force-stop / clear data / copy package ID
-- 🎚️ **Disabled only / System only filters** — plus a one-click Clear filters button
+- 🎚️ **Filters** — Disabled only / System only / name, **description and category** (search "telemetry" or "risky")
 - ↕️ **Scrollable package list** with a themed scrollbar
-- 🎨 **Refined light & dark themes**, filter by name or category, "Select recommended" bulk mode
-- ⚡ **Fast** — adb runs hidden (no console flashes), package details cached
-- ⌨️ **Shortcuts** — `Ctrl+F` filter, `F5`/`Ctrl+R` refresh, `Ctrl+D`/`Ctrl+E` disable/enable, `Ctrl+A` select all
+- 🎨 **Refined light & dark themes**
+- ⚡ **Fast** — bulk actions are batched into a handful of adb calls instead of one per app, adb runs hidden (no console flashes), details are cached and debounced
+- ⏹️ **Progress bar + Cancel** — long batches report progress and can be stopped between chunks
+- 🔌 **Restart adb server** — clears a wedged `device offline` connection and reconnects
+- 📂 **Open / clear the log file** from the File menu
+- 🪟 **Remembers your window** size, position and sort order
+- ⌨️ **Shortcuts** — `Ctrl+F` filter, `F5`/`Ctrl+R` refresh, `Ctrl+D`/`Ctrl+E` disable/enable, `Ctrl+A` select all, `Ctrl+Z` undo
 - 🖱️ **Double-click a row** to toggle it; right-click → refresh details
 - 🛠️ **Settings** — default IP, auto-connect, confirmations, warnings, adb path
 - 🔄 **Check for updates** — Help → Check for updates, or automatically on start (toggle in Settings)
@@ -70,8 +75,9 @@ Every operation is reversible. If something feels wrong, press **Restore all dis
 ## Command line
 
 ```bash
-python "TV Debloater.pyw"          # launch the GUI
-python "TV Debloater.pyw" --selftest   # run built-in logic checks
+python "TV Debloater.pyw"               # launch the GUI
+python "TV Debloater.pyw" --selftest    # run built-in logic checks
+python "TV Debloater.pyw" --smoke       # off-screen UI smoke test (no TV needed)
 ```
 
 ## Files
@@ -82,13 +88,14 @@ tvdebloater/
   app.py              GUI + adb logic (DebloaterApp)
   packages.py         curated package safety data — edit to extend the list
   storage.py          settings + history persistence
+  smoke.py            headless UI smoke test — fake adb, no TV required
 pyproject.toml        project metadata (also drives Pyright)
 docs/screenshot.png   UI screenshot for the README
 ```
 
 | Runtime file | Purpose |
 | --- | --- |
-| `settings.json` | Your preferences (created next to the launcher, git-ignored) |
+| `settings.json` | Your preferences + window state (created next to the launcher, git-ignored) |
 | `debloat_history.json` | Disabled-package history per TV — drives Restore all (git-ignored) |
 | `debloat.log` | Timestamped log of every action (git-ignored) |
 
@@ -118,6 +125,14 @@ PRs welcome! Things that would help:
 - Verified classifications from more TCL/Google TV models
 - Localization
 - Packaging as a standalone `.exe` (PyInstaller)
+
+Before opening a PR, please run both built-in checks — they need no TV and leave
+nothing behind:
+
+```bash
+python "TV Debloater.pyw" --selftest   # pure logic: curation, batch parsing, settings
+python "TV Debloater.pyw" --smoke      # drives the real widgets against a fake TV
+```
 
 ## License
 

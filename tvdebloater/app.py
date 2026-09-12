@@ -10,6 +10,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,72 @@ from .packages import (
 )
 from .storage import APP_DIR, LOG_PATH, Settings, load_history, save_history, stamp
 
-APP_VERSION = "1.5.0"
+# ---------- bulk-operation helpers -------------------------------------------
+# Every `pm`/`am` call costs a fresh adb process, which is what made bulk
+# operations slow. We instead splice a whole chunk of packages into ONE
+# `adb shell` script and split the output again on the host with a marker echo.
+BATCH_MARKER = "__TVDB__"
+BATCH_CHUNK = 8  # packages per adb round-trip
+
+# Package IDs are [A-Za-z0-9_.]; anything else must never reach a shell string.
+PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.]*$")
+
+# Words that mean the command failed even though adb itself returned 0.
+FAIL_WORDS = (
+    "error",
+    "failure",
+    "failed",
+    "exception",
+    "not installed",
+    "unknown package",
+    "unable to",
+    "denied",
+    "abort",
+    "unrecognized",
+)
+
+
+def chunked(items: list[str], size: int) -> list[list[str]]:
+    """Split `items` into consecutive chunks of at most `size`."""
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def build_batch_script(commands: list[tuple[str, str]]) -> str:
+    """One shell script that runs every command and marks its output."""
+    return "; ".join(
+        f"echo {BATCH_MARKER}{pkg}{BATCH_MARKER}; {cmd} 2>&1" for pkg, cmd in commands
+    )
+
+
+def parse_batch_output(text: str) -> dict[str, list[str]]:
+    """Split marked shell output back into {package: [output lines]}."""
+    blocks: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(BATCH_MARKER) and stripped.endswith(BATCH_MARKER):
+            current = stripped[len(BATCH_MARKER) : -len(BATCH_MARKER)].strip()
+            blocks.setdefault(current, [])
+        elif current is not None:
+            blocks[current].append(stripped)
+    return blocks
+
+
+def classify_pm_output(lines: list[str]) -> tuple[bool, str]:
+    """Decide whether a package's `pm`/`am` output means success.
+
+    `am force-stop` prints nothing on success, so empty output passes; any
+    "Error:"/"Failure" text from the package manager is a failure. adb's own
+    exit code can't be used here because a compound script only reports the
+    status of its last command.
+    """
+    text = " ".join(part for part in lines if part).strip()
+    if any(word in text.lower() for word in FAIL_WORDS):
+        return False, text
+    return True, text
+
+
+APP_VERSION = "1.6.0"
 APP_URL = "https://github.com/lazside/tv-debloater"
 
 # ---------- theme ------------------------------------------------------------
@@ -158,6 +224,9 @@ class DebloaterApp:
         self._info_text: str | None = None
         self._pending_refresh = False
         self._details_seq = 0  # stale-detail guard: newest selection wins
+        self._details_job: str | None = None  # debounce timer for the details fetch
+        self._pending_details: str | None = None
+        self._undo_serial: str | None = None  # the TV the undo stack belongs to
         self._log_lines = 0
         self.last_refresh = ""
 
@@ -196,9 +265,8 @@ class DebloaterApp:
         edit_menu.add_command(label="Select disabled", command=self.select_disabled)
         edit_menu.add_separator()
         edit_menu.add_command(label="Clear filters", command=self.clear_filters)
-        edit_menu.add_command(
-            label="Copy package ID", command=self.copy_pkg, accelerator="Ctrl+C"
-        )
+        # No accelerator on purpose: Ctrl+C must keep copying log text.
+        edit_menu.add_command(label="Copy package ID", command=self.copy_pkg)
         menubar.add_cascade(label="Edit", menu=edit_menu)
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="How to set up the TV…", command=self.open_help)
@@ -310,6 +378,11 @@ class DebloaterApp:
             columns=("app", "pkg", "version", "status", "cat"),
             show="headings",
             selectmode="extended",
+            # Requested height is only the *minimum*: `expand=True` grows it to
+            # whatever is left over. Keeping that minimum small stops the list
+            # from eating the fixed rows below it (the status row with the
+            # progress bar got squeezed to zero height when this was 10 rows).
+            height=4,
         )
         columns: list[tuple[str, str, int, Literal["w", "center"]]] = [
             ("app", "App", 170, "w"),
@@ -385,6 +458,10 @@ class DebloaterApp:
             state="disabled",
         )
         self.btn_allrec.pack(side="right")
+        self.btn_undo = ttk.Button(
+            actions, text="Undo", command=self.undo_last, state="disabled"
+        )
+        self.btn_undo.pack(side="right", padx=6)
 
         # Details panel (selected package info)
         self.det = ttk.Frame(self.root, padding=(16, 4))
@@ -415,15 +492,35 @@ class DebloaterApp:
         ttk.Label(
             self.root, text="Activity log", style="Field.TLabel", padding=(16, 10, 16, 0)
         ).pack(fill="x")
-        self.log = tk.Text(self.root, height=7, state="disabled", wrap="word")
+        # 5 lines, not 7: the fixed rows below the list must keep their space
+        # even at the 820x560 minimum, where the progress row is the tightest.
+        self.log = tk.Text(self.root, height=5, state="disabled", wrap="word")
         self.log.pack(fill="x", padx=16, pady=(4, 4))
+
+        # Status row: live stats left, selection count + progress right.
+        # The selection count used to fight with the stats line for the same
+        # label, so it gets a widget of its own.
+        status_row = ttk.Frame(self.root, padding=(16, 2, 16, 10))
+        status_row.pack(fill="x")
         self.status_var = tk.StringVar(value="Not connected")
-        ttk.Label(
-            self.root,
-            textvariable=self.status_var,
-            style="Status.TLabel",
-            padding=(16, 2, 16, 10),
-        ).pack(fill="x")
+        ttk.Label(status_row, textvariable=self.status_var, style="Status.TLabel").pack(
+            side="left"
+        )
+        self.sel_var = tk.StringVar(value="")
+        self.lbl_sel = ttk.Label(
+            status_row, textvariable=self.sel_var, style="Status.TLabel"
+        )
+        self.lbl_sel.pack(side="right")
+        # Progress bar + Cancel are packed on demand while an operation runs.
+        self.btn_cancel = ttk.Button(
+            status_row, text="Cancel", command=self.request_cancel, state="disabled"
+        )
+        self.progress = ttk.Progressbar(
+            status_row,
+            mode="determinate",
+            length=170,
+            style="Accent.Horizontal.TProgressbar",
+        )
 
     # ---------- adb helpers ----------
     def find_adb(self) -> str | None:
@@ -439,7 +536,9 @@ class DebloaterApp:
                 return p
         return None
 
-    def run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, args: list[str], timeout: float = 30
+    ) -> subprocess.CompletedProcess[str]:
         assert self.adb is not None, "adb missing"
         # GUI apps spawn adb constantly; without CREATE_NO_WINDOW every call
         # flashes a console window on Windows and slows the UI down.
@@ -447,12 +546,14 @@ class DebloaterApp:
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         return subprocess.run(
-            [self.adb, *args], capture_output=True, text=True, timeout=30, **kwargs
+            [self.adb, *args], capture_output=True, text=True, timeout=timeout, **kwargs
         )
 
-    def safe_run(self, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+    def safe_run(
+        self, args: list[str], timeout: float = 30
+    ) -> subprocess.CompletedProcess[str] | None:
         try:
-            return self.run(args)
+            return self.run(args, timeout=timeout)
         except (subprocess.SubprocessError, OSError) as e:
             self.log_msg(f"✖ adb error: {e}")
             return None
@@ -469,6 +570,7 @@ class DebloaterApp:
     def spawn(self, fn) -> None:
         if self.busy:
             return
+        self.cancel.clear()  # a fresh operation starts uncancelled
         self._set_busy(True)
 
         def wrap() -> None:
@@ -623,28 +725,119 @@ class DebloaterApp:
             return
         self.spawn(lambda: self._batch(sel, ["disable-user", "--user", "0"], "disable"))
 
-    def _batch(self, pkgs: list[str], action: list[str], label: str) -> None:
+    def _pm_args(self, serial: str, label: str, action: list[str], pkg: str) -> list[str]:
+        if label == "force-stop":
+            return ["-s", serial, "shell", "am", "force-stop", pkg]
+        return ["-s", serial, "shell", "pm", *action, pkg]
+
+    def _shell_cmd(self, label: str, action: list[str], pkg: str) -> str:
+        if label == "force-stop":
+            return f"am force-stop {pkg}"
+        return "pm " + " ".join([*action, pkg])
+
+    def _run_one(
+        self, serial: str, label: str, action: list[str], pkg: str
+    ) -> tuple[bool, str]:
+        """Single-package path: one adb process, exact old behaviour."""
+        r = self.safe_run(self._pm_args(serial, label, action, pkg))
+        if r is None:
+            return False, "adb failed"
+        msg = (r.stderr or r.stdout).strip()
+        if r.returncode != 0:
+            return False, msg
+        return classify_pm_output(msg.splitlines())
+
+    def _run_chunk(
+        self, serial: str, label: str, action: list[str], chunk: list[str]
+    ) -> dict[str, tuple[bool, str]] | None:
+        """Apply the action to a whole chunk in ONE adb round-trip.
+
+        Returns None when the batched output can't be trusted, in which case
+        the caller falls back to the per-package path.
+        """
+        script = build_batch_script(
+            [(pkg, self._shell_cmd(label, action, pkg)) for pkg in chunk]
+        )
+        r = self.safe_run(
+            ["-s", serial, "shell", script], timeout=20 + 6 * len(chunk)
+        )
+        if r is None:
+            return None
+        blocks = parse_batch_output(r.stdout or "")
+        if any(pkg not in blocks for pkg in chunk):
+            return None  # a marker got lost — do not trust the result
+        return {pkg: classify_pm_output(blocks[pkg]) for pkg in chunk}
+
+    def _batch(
+        self,
+        pkgs: list[str],
+        action: list[str],
+        label: str,
+        drop_failed: bool = False,
+    ) -> None:
+        """Run one action over many packages, in chunks, with progress + cancel.
+
+        One `adb shell` round-trip per chunk instead of one process per package:
+        spawning adb is the dominant cost of a bulk action, so 60 packages cost
+        60 processes before and 8 (BATCH_CHUNK) now.
+        """
         serial = self.serial
         if serial is None:
             return
+        work: list[str] = []
         for pkg in pkgs:
             if label == "disable" and category_of(pkg) == "protected":
                 self.log_msg(f"⛔ Skipped protected package: {pkg}")
                 continue
-            cmd = (
-                ["-s", serial, "shell", "am", "force-stop", pkg]
-                if label == "force-stop"
-                else ["-s", serial, "shell", "pm", *action, pkg]
-            )
-            r = self.safe_run(cmd)
-            if r is None or r.returncode != 0:
-                self.log_msg(
-                    f"✖ {PAST_TENSE[label]} {pkg}: {(r.stderr or r.stdout).strip() if r else 'adb failed'}"
-                )
+            if not PKG_NAME_RE.match(pkg):
+                self.log_msg(f"⛔ Skipped unexpected package name: {pkg!r}")
                 continue
-            self.log_msg(f"✔ {PAST_TENSE[label]} {pkg} — {describe(pkg)}")
-            if label in ("disable", "enable"):
-                self._hist(pkg, enabled=(label == "enable"))
+            work.append(pkg)
+        if not work:
+            return
+        new_state = {"disable": "disabled", "enable": "enabled"}.get(label, "")
+        total, done, ok_count = len(work), 0, 0
+        applied: list[tuple[str, str]] = []
+        self.q.put(("progress", (0, total)))
+        for chunk in chunked(work, BATCH_CHUNK):
+            if self.cancel.is_set():
+                self.log_msg(f"⏹ Cancelled — {total - done} package(s) left untouched.")
+                break
+            results = self._run_chunk(serial, label, action, chunk)
+            if results is None:
+                self.log_msg("⚠ Batched call unusable — retrying package by package.")
+                results = {pkg: self._run_one(serial, label, action, pkg) for pkg in chunk}
+            for pkg in chunk:
+                done += 1
+                ok, detail = results[pkg]
+                if ok:
+                    ok_count += 1
+                    self.log_msg(f"✔ {PAST_TENSE[label]} {pkg} — {describe(pkg)}")
+                    if new_state:
+                        # Only record a real state change: history and undo must
+                        # describe what this tool changed, not what it was asked
+                        # to touch (re-disabling an already disabled app is a
+                        # no-op, and undoing it would enable a disabled app).
+                        changed = self.packages.get(pkg) != new_state
+                        # Flip the cached state so the list is right immediately.
+                        self.q.put(("pkg", (pkg, new_state)))
+                        if changed:
+                            self._hist(pkg, enabled=(label == "enable"))
+                            applied.append((pkg, label))
+                else:
+                    self.log_msg(
+                        f"✖ {PAST_TENSE[label]} {pkg} failed — {detail or 'no output'}"
+                    )
+                    if drop_failed:
+                        self._hist(pkg, enabled=True)  # don't retry it forever
+            self.q.put(("progress", (done, total)))
+            if applied:
+                self.q.put(("undo", list(applied)))
+        self.log_msg(
+            f"✔ {PAST_TENSE[label]} {ok_count} of {total} package(s)."
+            if done == total
+            else f"⏹ Stopped after {done} of {total} package(s) — {ok_count} ok."
+        )
 
     def clear_data(self) -> None:
         if self.busy or not self.serial:
@@ -676,28 +869,23 @@ class DebloaterApp:
             if not targets:
                 self.log_msg("Nothing disabled on this TV.")
                 return
+            unknown = [
+                p
+                for p in targets
+                if p not in self.history.get(self.serial, [])
+            ]
             if not messagebox.askokcancel(
                 "Restore all",
-                f"No history from this tool. Re-enable ALL {len(targets)} "
-                f"disabled packages found on the TV?",
+                f"No history from this tool on this TV.\n\n"
+                f"Re-enable ALL {len(targets)} disabled package(s) found on the TV?\n"
+                f"That includes anything disabled by you, another tool, or the TV "
+                f"itself ({len(unknown)} package(s)).",
             ):
                 return
         self.spawn(lambda: self._restore_many(targets))
 
     def _restore_many(self, pkgs: list[str]) -> None:
-        serial = self.serial
-        if serial is None:
-            return
-        for pkg in pkgs:
-            r = self.safe_run(["-s", serial, "shell", "pm", "enable", pkg])
-            if r is None or r.returncode != 0:
-                self.log_msg(
-                    f"✖ enable {pkg} failed — removing from history: {(r.stderr or r.stdout).strip() if r else ''}"
-                )
-                self._hist(pkg, enabled=True)  # drop from history either way
-                continue
-            self.log_msg(f"✔ enabled {pkg} — {describe(pkg)}")
-            self._hist(pkg, enabled=True)
+        self._batch(pkgs, ["enable"], "enable", drop_failed=True)
 
     def reboot_tv(self) -> None:
         if self.busy or not self.serial:
@@ -714,17 +902,145 @@ class DebloaterApp:
         self.log_msg(f"Rebooting TV… ({r.stdout.strip() if r else 'adb failed'})")
         self.q.put(("disconnected", None))
 
+    # ---------- undo ----------
+    def undo_last(self) -> None:
+        """Reverse the packages touched by the most recent disable/enable batch."""
+        if self.busy or not self.serial:
+            return
+        if not self.undo or self._undo_serial != self.serial:
+            # Never replay another TV's batch onto this one.
+            self.log_msg("Nothing to undo for this TV in this session.")
+            return
+        undo_label = "enable" if self.undo[0][1] == "disable" else "disable"
+        targets = [pkg for pkg, _ in self.undo]
+        if undo_label == "disable":
+            targets = [p for p in targets if category_of(p) != "protected"]
+        if not targets:
+            return
+        verb = "re-enable" if undo_label == "enable" else "re-disable"
+        if self.settings.data["confirm"] and not messagebox.askokcancel(
+            "Undo last action",
+            f"Undo the last action?\n\nThis will {verb} {len(targets)} package(s).\n"
+            f"Undo again to go back — nothing is ever uninstalled.",
+        ):
+            return
+        self.log_msg(f"↩ Undo: {verb} {len(targets)} package(s)…")
+        action = (
+            ["enable"] if undo_label == "enable" else ["disable-user", "--user", "0"]
+        )
+        self.spawn(lambda: self._batch(targets, action, undo_label))
+
+    def request_cancel(self) -> None:
+        """Ask the running batch to stop between chunks.
+
+        Only flips a threading flag and reports through the queue: widget calls
+        stay on the GUI thread even if this is ever called from a worker.
+        """
+        if not self.busy:
+            return
+        self.cancel.set()
+        self.q.put(("cancelled", None))
+
+    # ---------- adb server / log file ----------
+    def restart_adb(self) -> None:
+        """Kill and restart the adb server, then reconnect to the same TV.
+
+        Fixes the classic "device offline" / wedged-server cases without
+        leaving the app or opening a terminal.
+        """
+        if self.busy or not self.adb:
+            return
+        self.spawn(self._restart_adb)
+
+    def _restart_adb(self) -> None:
+        target = self.serial
+        self.log_msg("↻ Restarting the adb server…")
+        if self.safe_run(["kill-server"]) is None or self.safe_run(["start-server"]) is None:
+            return
+        self.log_msg("✔ adb server restarted.")
+        self.q.put(("disconnected", None))
+        if target:
+            self._connect(target)
+
+    def open_log(self) -> None:
+        if not os.path.exists(LOG_PATH):
+            messagebox.showinfo("Log", "No log file yet — connect to a TV first.")
+            return
+        try:
+            opener = getattr(os, "startfile", None)
+            if opener is not None:
+                opener(LOG_PATH)
+            else:
+                webbrowser.open(f"file://{LOG_PATH}")
+        except OSError as e:
+            messagebox.showerror("Log", f"Could not open {LOG_PATH}:\n{e}")
+
+    def clear_log(self) -> None:
+        if not messagebox.askokcancel(
+            "Clear log", "Clear the on-screen log and delete debloat.log?"
+        ):
+            return
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+        self._log_lines = 0
+        with contextlib.suppress(OSError):
+            os.remove(LOG_PATH)
+        self.log_msg("Log cleared.")
+
+    # ---------- window state ----------
+    def on_close(self) -> None:
+        self._save_window_state()
+        self.root.destroy()
+
+    def _save_window_state(self) -> None:
+        """Remember geometry + sort so the window reopens where you left it."""
+        with contextlib.suppress(tk.TclError):
+            if self.root.state() == "normal":
+                self.settings.data["window"] = self.root.geometry()
+        self.settings.data["sort_key"] = self.sort_key
+        self.settings.data["sort_rev"] = self.sort_rev
+        self.settings.save()
+
     # ---------- selection helpers ----------
+    def _rows(self) -> list[str]:
+        return list(self.tree.get_children())
+
+    def _show_selection_count(self) -> None:
+        n = len(self.tree.selection())
+        self.sel_var.set(f"{n} package(s) selected" if n > 1 else "")
+
+    def _set_selection(self, items: list[str]) -> None:
+        """Replace the selection in one call (one <<TreeviewSelect>> event)."""
+        if items:
+            self.tree.selection_set(*items)
+        else:
+            current = self.tree.selection()
+            if current:
+                self.tree.selection_remove(*current)
+        self._show_selection_count()
+
     def select_recommended(self) -> None:
-        self.cat_var.set("Recommended")
-        self.tree.selection_remove(*self.tree.selection())
-        for i in self.tree.get_children():
-            if self.tree.set(i, "cat") == "Recommended":
-                self.tree.selection_add(i)
+        """Select the recommended packages without quietly changing the view."""
+        if self.cat_var.get() not in ("All", "Recommended"):
+            # Otherwise the selection would be invisible — so say so out loud.
+            self.cat_var.set("All")
+            self.log_msg("ℹ Filter reset to 'All' so the recommended apps are visible.")
+        self._set_selection(
+            [i for i in self._rows() if self.tree.set(i, "cat") == "Recommended"]
+        )
 
     def select_all(self) -> None:
-        for i in self.tree.get_children():
-            self.tree.selection_add(i)
+        self._set_selection(self._rows())
+
+    def select_disabled(self) -> None:
+        """Select every visible row the TV currently reports as disabled."""
+        if not self.serial:
+            return
+        self._set_selection(
+            [i for i in self._rows() if self.tree.set(i, "status") == "disabled"]
+        )
+        self.log_msg(f"Selected {len(self.tree.selection())} disabled package(s).")
 
     def on_right_click(self, event) -> None:
         item = self.tree.identify_row(event.y)
@@ -763,11 +1079,20 @@ class DebloaterApp:
             self.details_cache.pop(pkg, None)
             self.on_select()
 
-    def on_double_click(self, _event=None) -> None:
-        sel = self.tree.selection()
-        if not sel or self.busy or not self.serial:
+    def on_double_click(self, event=None) -> None:
+        """Toggle the package under the cursor.
+
+        Deliberately uses the clicked row rather than the current selection:
+        double-clicking a column heading used to toggle whatever happened to be
+        selected at the time.
+        """
+        row = self.tree.identify_row(event.y) if event is not None else ""
+        if not row:
             return
-        pkg = self.tree.set(sel[0], "pkg")
+        if self.busy or not self.serial:
+            return
+        self.tree.selection_set(row)
+        pkg = self.tree.set(row, "pkg")
         if category_of(pkg) == "protected":
             self.log_msg(f"⛔ Protected — cannot toggle: {pkg}")
             return
@@ -815,35 +1140,65 @@ class DebloaterApp:
         self.root.bind("<Control-d>", lambda _e: self.toggle(False))
         self.root.bind("<Control-e>", lambda _e: self.toggle(True))
         self.root.bind("<Control-a>", self._select_all_evt)
+        self.root.bind("<Control-z>", self._undo_evt)
 
     def _select_all_evt(self, _event=None) -> str:
         self.select_all()
         return "break"
 
+    def _undo_evt(self, _event=None) -> str:
+        self.undo_last()
+        return "break"
+
     def on_select(self, _event=None) -> None:
         sel: list[str] = list(self.tree.selection())
+        self._show_selection_count()
         if not sel:
             self._update_status()
             self._show_details(None, None)
+            self._details_seq += 1  # orphan any in-flight details fetch
             return
-        if len(sel) > 1:
-            self.status_var.set(f"{len(sel)} packages selected")
         pkg = self.tree.set(sel[0], "pkg")
         if len(sel) == 1:
             self.status_var.set(
                 f"{label_of(pkg)} — {describe(pkg)}  [{CATEGORY_LABEL[category_of(pkg)]}]"
             )
-        if pkg in self.details_cache:
-            self._show_details(pkg, self.details_cache[pkg])
-        else:
-            threading.Thread(
-                target=self._fetch_details, args=(pkg,), daemon=True
-            ).start()
+        self._request_details(pkg)
 
-    def _fetch_details(self, pkg: str) -> None:
+    def _request_details(self, pkg: str) -> None:
+        """Show cached details instantly, otherwise fetch them after a pause.
+
+        The 180 ms debounce plus a generation token means arrowing down the
+        list fires one `dumpsys` instead of one thread per row, and the newest
+        selection always wins.
+        """
+        if pkg in self.details_cache:
+            self._details_seq += 1
+            self._show_details(pkg, self.details_cache[pkg])
+            return
+        job = self._details_job
+        if job is not None:
+            with contextlib.suppress(tk.TclError):
+                self.root.after_cancel(job)
+        self._pending_details = pkg
+        self._details_seq += 1
+        self._details_job = self.root.after(180, self._start_details_fetch)
+
+    def _start_details_fetch(self) -> None:
+        self._details_job = None
+        pkg = self._pending_details
+        if pkg is None:
+            return
+        threading.Thread(
+            target=self._fetch_details, args=(pkg, self._details_seq), daemon=True
+        ).start()
+
+    def _fetch_details(self, pkg: str, seq: int = 0) -> None:
         serial = self.serial
         if serial is None:
             return
+        if seq != self._details_seq:
+            return  # the user already moved on — don't spend adb calls on it
         info: dict[str, str] = {}
         r = self.safe_run(["-s", serial, "shell", "dumpsys", "package", pkg])
         if r:
@@ -868,7 +1223,7 @@ class DebloaterApp:
         info["system"] = "yes" if pkg in self.system else "no"
         info.setdefault("versionName", self.versions.get(pkg, "—"))
         self.details_cache[pkg] = info
-        self.q.put(("details", pkg))
+        self.q.put(("details", (pkg, seq)))
 
     def _show_details(self, pkg: str | None, info: dict[str, str] | None) -> None:
         if pkg is None or info is None:
@@ -932,6 +1287,16 @@ class DebloaterApp:
             elif kind == "hist":
                 pkg, enabled = payload
                 self._apply_history(pkg, enabled)
+            elif kind == "cancelled":
+                self.btn_cancel.configure(state="disabled")
+                self.log_msg("⏹ Cancel requested — stopping after the current chunk.")
+            elif kind == "progress":
+                done, total = payload
+                self.progress.configure(maximum=max(total, 1), value=done)
+            elif kind == "undo":
+                self.undo = list(payload)
+                self._undo_serial = self.serial  # the undo stack is per TV
+                self.btn_undo.configure(state="normal")
             elif kind == "connected":
                 self.serial = payload
                 self._set_connected(True)
@@ -942,9 +1307,13 @@ class DebloaterApp:
                 self.serial = None
                 self._set_connected(False)
             elif kind == "details":
-                pkg = payload
+                pkg, seq = payload
                 sel = self.tree.selection()
-                if sel and self.tree.set(sel[0], "pkg") == pkg:
+                if (
+                    seq == self._details_seq
+                    and sel
+                    and self.tree.set(sel[0], "pkg") == pkg
+                ):
                     self._show_details(pkg, self.details_cache.get(pkg))
             elif kind == "updates":
                 latest, notify = payload
@@ -995,6 +1364,10 @@ class DebloaterApp:
             if c == self.sort_key:
                 arrow = " ▲" if not self.sort_rev else " ▼"
             self.tree.heading(c, text=text + arrow)
+        # Remember the choice: the column survives a restart.
+        self.settings.data["sort_key"] = self.sort_key
+        self.settings.data["sort_rev"] = self.sort_rev
+        self.settings.save()
         self.render()
 
     def clear_filters(self) -> None:
@@ -1002,6 +1375,16 @@ class DebloaterApp:
         self.cat_var.set("All")
         self.sys_only.set(False)
         self.render()
+
+    def _matches(self, pkg: str, cat: str, needle: str) -> bool:
+        """Filter on app name, package ID, description *and* category.
+
+        So "telemetry" or "risky" finds apps you'd never know the package ID of.
+        """
+        haystack = " ".join(
+            (label_of(pkg), pkg, describe(pkg), CATEGORY_LABEL[cat])
+        ).lower()
+        return needle in haystack
 
     def render(self) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -1024,7 +1407,7 @@ class DebloaterApp:
                 continue
             if self.sys_only.get() and pkg not in self.system:
                 continue
-            if f not in pkg.lower() and f not in label_of(pkg).lower():
+            if f and not self._matches(pkg, c, f):
                 continue
             rows.append((pkg, state, c))
         key = {
@@ -1048,6 +1431,7 @@ class DebloaterApp:
                 ),
                 tags=(c,),
             )
+        self._show_selection_count()
         self._update_status()
 
     def _stats_text(self) -> str:
@@ -1097,6 +1481,16 @@ class DebloaterApp:
             self.btn_clearf,
         ):
             b.configure(state=state)
+        if busy:
+            self.progress.configure(maximum=100, value=0)
+            self.btn_cancel.configure(state="normal")
+            # Cancel packed before the bar so it sits to the bar's right.
+            self.btn_cancel.pack(side="right", padx=(0, 8))
+            self.progress.pack(side="right")
+        else:
+            self.btn_cancel.pack_forget()
+            self.progress.pack_forget()
+            self.btn_undo.configure(state="normal" if self.undo else "disabled")
 
     def _set_connected(self, on: bool) -> None:
         if on:
@@ -1266,6 +1660,17 @@ class DebloaterApp:
         style.map(
             "Vertical.TScrollbar",
             background=[("pressed", c["border_strong"]), ("active", c["border_strong"])],
+        )
+
+        # Progress bar for bulk operations
+        style.configure(
+            "Accent.Horizontal.TProgressbar",
+            background=accent,
+            troughcolor=c["surface_alt"],
+            bordercolor=border,
+            lightcolor=accent,
+            darkcolor=accent,
+            thickness=10,
         )
 
         # ----- log -----
@@ -1551,14 +1956,15 @@ class DebloaterApp:
         if self.busy or not self.serial:
             return
         pkg = "com.android.vending"
+        confirm = self.settings.data["confirm"]  # honour the preference both ways
         if self.packages.get(pkg) == "disabled":
-            if self.settings.data["confirm"] and not messagebox.askokcancel(
+            if confirm and not messagebox.askokcancel(
                 "Play Store", "Enable the Play Store again?"
             ):
                 return
             self.spawn(lambda: self._batch([pkg], ["enable"], "enable"))
         else:
-            if not messagebox.askokcancel(
+            if confirm and not messagebox.askokcancel(
                 "Play Store",
                 "Disable the Play Store?\n\nStops app updates & installs from the store.\n"
                 "Reversible via Enable / Restore all.",
@@ -1640,16 +2046,52 @@ def selftest() -> int:
     expected = (1, 5, 0)
     assert parse_version("v1.5.0") == expected
     assert parse_version("2.10.3") > parse_version("2.9.9")
+    assert parse_version(APP_VERSION) >= (1, 6, 0), "bump APP_VERSION with features"
+
+    # --- bulk-operation helpers (the fast path behind every bulk action) ---
+    assert chunked(["a", "b", "c", "d", "e"], 2) == [["a", "b"], ["c", "d"], ["e"]]
+    assert chunked(["a"], 8) == [["a"]] and chunked([], 4) == []
+    cmd = "pm disable-user --user 0 com.x"
+    assert build_batch_script([("com.x", cmd)]) == (
+        f"echo {BATCH_MARKER}com.x{BATCH_MARKER}; {cmd} 2>&1"
+    )
+    # Two packages: one clean disable, one failure, one silent force-stop.
+    raw = "\r\n".join(
+        [
+            f"{BATCH_MARKER}com.a{BATCH_MARKER}",
+            "Package com.a new state: disabled-user",
+            f"{BATCH_MARKER}com.b{BATCH_MARKER}",
+            "Failure [not installed for 0]",
+            f"{BATCH_MARKER}com.c{BATCH_MARKER}",
+            "",
+        ]
+    )
+    blocks = parse_batch_output(raw)
+    assert list(blocks) == ["com.a", "com.b", "com.c"], blocks
+    assert classify_pm_output(blocks["com.a"])[0] is True
+    assert classify_pm_output(blocks["com.b"])[0] is False
+    assert classify_pm_output(blocks["com.c"]) == (True, "")  # force-stop is silent
+    assert classify_pm_output(["Error: java.lang.SecurityException"])[0] is False
+    # Package IDs are the only thing that may reach a shell string.
+    assert PKG_NAME_RE.match("com.tcl.gallery") and PKG_NAME_RE.match("android")
+    for bad in ("com.x; reboot", "com.x && rm -rf /", "com.x`id`", "", "$(id)", "com.x y"):
+        assert not PKG_NAME_RE.match(bad), bad
+
     p = os.path.join(tempfile.gettempdir(), "tvdebloat_selftest.json")
     try:
         s = Settings(path=p)
         s.data["ip"] = "10.0.0.9"
         s.data["dark_theme"] = False
+        s.data["window"] = "900x600+10+20"
+        s.data["sort_key"] = "status"
         s.save()
         s2 = Settings(path=p)
         assert s2.data["ip"] == "10.0.0.9" and not s2.data["dark_theme"]
+        assert s2.data["window"] == "900x600+10+20"
+        assert s2.data["sort_key"] == "status"
+        assert set(Settings.DEFAULTS) <= set(s2.data)
     finally:
         if os.path.exists(p):
             os.remove(p)
-    _out("SELFTEST OK — categorize / protect / settings verified")
+    _out("SELFTEST OK — categorize / protect / batch / settings verified")
     return 0

@@ -1,6 +1,33 @@
 # Changelog
 
-## [Unreleased]
+## [1.6.0] — 2026-09-12
+
+### Added
+
+- ⚡ **Bulk actions are batched.** A selection is applied in chunks of eight
+  inside a single `adb shell` script (with marker echoes split apart again on
+  the host) instead of one adb process per app — disabling 60 apps is a handful
+  of round-trips instead of 60. If a batched call can't be trusted, the app
+  falls back to one call per package
+- ⏹️ **Progress bar + Cancel.** Long operations show a determinate progress bar
+  in the status row and can be stopped between chunks; whatever was already
+  applied stays applied, and the log says how many packages were left untouched
+- ↩️ **Undo last action** (`Ctrl+Z`, the Undo button, or Edit → Undo) reverses
+  the most recent disable/enable batch; undo again to go back. The stack is
+  bound to the TV it was built on so it can't leak onto another device
+- 🔌 **Restart adb server** (File menu) — kills and restarts the adb server and
+  reconnects, for wedged `device offline` sessions
+- 📂 **Log file actions** (File menu) — open `debloat.log`, or clear it
+- 🪟 **Window state is remembered** — size, position and sort column persist in
+  `settings.json`, so the window reopens as you left it
+- 🔎 **The filter also matches descriptions and categories** — searching
+  "telemetry" or "risky" finds apps you'd never know the package ID of
+- 🧾 **Selection count** now has its own slot in the status bar instead of
+  fighting the live stats for the same label
+- 🧪 **`--smoke`**: a committed headless UI test that drives the real widgets
+  against a fake TV (connect, refresh, filter, bulk disable, undo, cancel,
+  double-click, restart-adb, small-window layout). `--selftest` now also covers
+  the batch-command helpers and the shell-injection guard
 
 ### Changed
 
@@ -11,15 +38,30 @@
   toolbars, an "Activity log" label, and a themed scrollbar
 - 🪟 Help / About / Settings dialogs pull their colors from the same palette and
   size themselves to their content, centered over the window
+- 📐 The package list and the log no longer reserve more vertical space than
+  they need, so the status row (progress bar + Cancel) can't be squeezed
+  off-screen; the log is 5 lines instead of 7
 - 🧹 Removed the now-unused `self._bg` attribute
 - 📸 `docs/screenshot.png` re-shot for the new light theme
 
-### Added
-
-- Vertical scrollbar for the package list
-
 ### Fixed
 
+- **Double-click toggled the wrong package.** It acted on the current selection
+  instead of the row under the cursor, so double-clicking a column heading (to
+  re-sort) disabled whatever happened to be selected
+- **Arrowing down the list fired a `dumpsys` thread per row.** The details
+  panel is now debounced (180 ms) behind a generation token: the newest
+  selection wins, and one fetch happens instead of a thread storm
+- **Cancel touched a widget from a worker thread** — it now only flips a flag
+  and reports through the queue, keeping every Tk call on the GUI thread
+- **History and undo recorded no-op changes.** Re-disabling an already disabled
+  app is no longer written to `debloat_history.json` — otherwise "Undo" would
+  have *enabled* an app the TV had disabled before the tool ever ran
+- **"Select recommended" silently replaced the category filter**; it now resets
+  the filter to "All" and says so in the log
+- **"Toggle Play Store" ignored "Ask before every operation"** when disabling
+- **Restore all (no history)** now spells out that it also re-enables apps
+  disabled by you, another tool, or the TV itself
 - **The UI could go permanently silent.** `drain()` used `return` on the
   "update check failed (offline)" branch, which exited the message pump for the
   rest of the session — log lines, the status bar and "connected" events all
@@ -32,7 +74,7 @@
 - 📄 README claimed Python 3.8+; the code needs 3.10+ (`X | Y` annotations)
 - 📄 README's code blocks were closed with a *```text* fence, which is not a
   valid closing fence — three blocks rendered wrong on GitHub
-- 🔢 `pyproject.toml` version (1.1.0) had drifted from `APP_VERSION` (1.5.0)
+- 🔢 `pyproject.toml` version (1.1.0) had drifted from `APP_VERSION`
 
 ## [1.5.0] — 2026-08-08
 
